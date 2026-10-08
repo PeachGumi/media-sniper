@@ -180,7 +180,13 @@ async function runBackgroundContract() {
   eq(all.queued, 0, 'Save All does not queue duplicate variant downloads');
   await settle();
   eq(chrome.__ffmpegRuns.length, 1, 'Save All starts one HLS job');
-  eq(chrome.__ffmpegRuns[0].url, lower.url, 'Save All uses the selected variant playlist');
+  // The rendition (path) is what the selection means. The query the master
+  // carried is only attached on retry now: fetching the variant exactly as the
+  // master wrote it is what token-signed CDNs accept.
+  eq(L.hlsVariantPathKey(chrome.__ffmpegRuns[0].url), L.hlsVariantPathKey(lower.url),
+    'Save All uses the selected variant playlist');
+  ok(chrome.__ffmpegRuns[0].url.indexOf('?') === -1,
+    'the variant is fetched as the master wrote it, without the inherited query');
   // The selected variant's audio rendition reaches the mux as a locally built
   // track (audioFileUrl); two network inputs cannot be open at once in this
   // libav build, so audioUrl stays null for a two-source VOD job.

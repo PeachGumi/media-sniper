@@ -76,6 +76,33 @@ Request-header handling is constrained by the security boundary:
 - caches are bounded and short-lived;
 - captured authentication headers are not persisted.
 
+### `declarativeNetRequest`
+
+Used for exactly one purpose: replaying the player's own `Referer` (and, when the
+player sent one, `Origin`) on media requests the extension makes itself.
+
+Those two headers cannot be set from `fetch()` - both are on the forbidden header
+list, so a value put in `headers` is dropped and the request leaves without it -
+while some CDNs serve media only to the referer their own player sends. A session
+rule can set the header after the request is built, which is why the permission
+is there.
+
+What the rules can touch is deliberately narrow:
+
+- one rule per media host, created only for a host the page's player itself used
+  or that the reported media belongs to;
+- the referer value is the one the player's request carried for that host (or the
+  reporting frame's own referer, which is what the browser would have sent);
+- `initiatorDomains` limits each rule to requests this extension initiates, so
+  the page's own traffic is never modified;
+- `resourceTypes` limits it to `xmlhttprequest`, `media` and `other`, never
+  `main_frame`;
+- rules are **session** rules: they are gone when the browser closes, and only
+  headers are modified - no request is blocked, redirected or rewritten.
+
+No other declarativeNetRequest feature is used: no static rulesets, no blocking,
+no redirect, no `declarativeNetRequestFeedback`.
+
 ### `offscreen`
 
 Creates the Manifest V3 offscreen document used for Blob URLs, OPFS-backed media assembly, and the bundled ffmpeg/libav.js processing paths.

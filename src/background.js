@@ -647,8 +647,12 @@ function publicJobs() {
   return jobs.slice(0, MAX_ITEMS_PER_TAB);
 }
 
-function startDirect(entry) {
+async function startDirect(entry) {
   const url = entry.item.url;
+  // Before chrome.downloads gets the URL: a hotlink-protected CDN answers a
+  // request without the player's Referer with 403, which used to cost a failed
+  // download plus the fallback retry for every referer-gated host.
+  await ensurePlayerReferer([url], entry.item.pageUrl, entry.item.headers);
   const opts = { url: url };
   // ユーザー指定: フォルダ管理なし、~/Downloads 直下にフラット保存。
   // conflictAction は uniquify: 同名ファイルは上書きせず番号付きで残す。
@@ -686,13 +690,16 @@ chrome.downloads.onChanged.addListener(function (delta) {
 // offscreen blob URL. Used when chrome.downloads.download gets 403'd by a
 // hotlink-protecting CDN.
 // ---------------------------------------------------------------------------
-function fallbackDownload(entry) {
+async function fallbackDownload(entry) {
   const item = entry.item;
   entry.status = 'fallback';
   persistActiveJobs();
   // captured player headers first (webRequest path), item.headers second
   // (popup/adapter path)
   const headers = headersFor(item.url, item.headers, item.pageUrl);
+  // The Referer half of "captured player headers" cannot be sent by fetch at
+  // all; install it as a rule before the offscreen document fetches.
+  await ensurePlayerReferer([item.url], item.pageUrl, item.headers);
   // offscreen fetches the body itself (bytes never cross SW messaging)
   const mime = item.contentType || 'video/mp4';
   makeBlobUrlFromRemote(item.url, mime, headers).then(function (made) {
@@ -947,6 +954,7 @@ async function runHlsJob(jobKey, playlistUrl) {
   // Replay the headers the page's player used for this playlist (X's CDN
   // requires Authorization: Bearer *** playlists AND segments alike).
   const hdrs = headersFor(playlistUrl, null, job.pageUrl);
+  await ensurePlayerReferer([playlistUrl], job.pageUrl, null);
 
   job.status = 'fetching';
   const masterText = await swFetchText(playlistUrl, hdrs);
@@ -957,14 +965,36 @@ async function runHlsJob(jobKey, playlistUrl) {
   let variant = null;
 
   if (masterParsed.type === 'master') {
-    variant = masterParsed.variants.find(function (candidate) {
-      const candidateUrl = withToken(candidate.url, candidate.token);
-      const candidateKey = L.hlsVariantKey({ url: candidateUrl });
-      return (job.variantUrl && candidateUrl === job.variantUrl) ||
-        (job.variantKey && (candidateUrl === job.variantKey || candidateKey === job.variantKey));
-    }) || L.pickBestVariant(masterParsed.variants);
-    if (!variant) throw new Error('no variants in master playlist');
-    mediaUrl = withToken(variant.url, variant.token);
+    // Two candidate URLs per rendition: the variant URI exactly as the master
+    // wrote it, and the same URI with the master's own query carried over.
+    // Which one a CDN accepts is site-specific - a token signed for the
+    // master's path is refused on the variant (hianime's variant answered 403
+    // for the carried token while the page's own player requests the variant
+    // with no query at all), and other hosts need the carried query. So the
+    // plain URI is tried first and the carried one is the retry, which cannot
+    // lose a download either way.
+    const entries = masterParsed.variants.map(function (raw) {
+      return { raw: raw, plain: raw.url, tokened: withToken(raw.url, raw.token) };
+    });
+    const wanted = job.variantUrl || job.variantKey;
+    let chosen = null;
+    if (wanted) {
+      // Match on the path: the quality the user picked is the same rendition
+      // whether or not the query survived the round trip through the popup.
+      const wantedPath = L.hlsVariantPathKey(wanted);
+      chosen = entries.find(function (entry) {
+        return entry.plain === wanted || entry.tokened === wanted ||
+          L.hlsVariantPathKey(entry.plain) === wantedPath ||
+          L.hlsVariantPathKey(entry.tokened) === wantedPath;
+      }) || null;
+    }
+    if (!chosen) {
+      const best = L.pickBestVariant(masterParsed.variants);
+      chosen = entries.find(function (entry) { return entry.raw === best; }) || entries[0] || null;
+    }
+    if (!chosen) throw new Error('no variants in master playlist');
+    variant = chosen.raw;
+    mediaUrl = chosen.plain;
     if (!job.audioUrl) job.audioUrl = pickAudioUrl(masterParsed, variant);
     job.status = 'fetching';
     // The variant playlist can live on another host than the master (the master
@@ -972,10 +1002,27 @@ async function runHlsJob(jobKey, playlistUrl) {
     // gate it before fetching, not after.
     const variantGate = await hostAccessGate([mediaUrl], job, job.pageUrl);
     if (variantGate) throw variantGate;
-    mediaText = await swFetchText(mediaUrl, headersFor(mediaUrl, hdrs, playlistUrl));
+    await ensurePlayerReferer([mediaUrl, job.audioUrl], job.pageUrl, null);
+    mediaText = await swFetchText(mediaUrl, headersFor(mediaUrl, hdrs, playlistUrl)).catch(async function (err) {
+      if (chosen.tokened === chosen.plain) throw err;
+      if (!/\bhttp (401|403)\b/.test(String((err && err.message) || ''))) throw err;
+      // This host wanted the master's query on the variant after all.
+      mediaUrl = chosen.tokened;
+      const retryGate = await hostAccessGate([mediaUrl], job, job.pageUrl);
+      if (retryGate) throw retryGate;
+      await ensurePlayerReferer([mediaUrl], job.pageUrl, null);
+      return await swFetchText(mediaUrl, headersFor(mediaUrl, hdrs, playlistUrl));
+    });
   }
 
   const media = L.parseM3u8(mediaText, mediaUrl);
+  // The variant playlist names the hosts the segments (and the separate audio
+  // rendition) actually live on; those are the requests a referer check sees.
+  await ensurePlayerReferer(
+    oneUrlPerHost([mediaUrl, job.audioUrl, media.initUrl].concat(media.segments.map(function (s) { return s.url; }))),
+    job.pageUrl,
+    null
+  );
   if (media.type !== 'media') throw new Error('not a media playlist');
   if (!media.segments.length) throw new Error('playlist has no segments');
 
@@ -1035,7 +1082,11 @@ async function runHlsJob(jobKey, playlistUrl) {
   let audioPlaylistText = null;
   let audioFileUrl = null;
   if (!media.live) {
-    playlistText = L.rewriteHlsUrisAbs(mediaText, mediaUrl).text;
+    // Resolved URIs, then the demuxer's extension whitelist: CDNs that disguise
+    // segments as .jpg/.html/.png are refused by the HLS demuxer outright
+    // ("not in allowed_segment_extensions" -> "Invalid data found"), which is
+    // how a referer fix alone would still end as a failed download.
+    playlistText = L.hlsDemuxerSafePlaylist(L.rewriteHlsUrisAbs(mediaText, mediaUrl).text).text;
     if (twoSource) {
       // The video track needs no second network input: this libav build cannot
       // open two jsfetch inputs at once (the second input's first segment never
@@ -1046,9 +1097,15 @@ async function runHlsJob(jobKey, playlistUrl) {
       // playlist as a second input, which is what it did before.
       try {
         const audioHeadersForRendition = headersFor(job.audioUrl, hdrs, playlistUrl);
+        await ensurePlayerReferer([job.audioUrl], job.pageUrl, null);
         const audioText = await swFetchText(job.audioUrl, audioHeadersForRendition);
         const audioParsed = L.parseM3u8(audioText, job.audioUrl);
         if (audioParsed.segments && audioParsed.segments.length) {
+          await ensurePlayerReferer(
+            oneUrlPerHost([audioParsed.initUrl].concat(audioParsed.segments.map(function (s) { return s.url; }))),
+            job.pageUrl,
+            null
+          );
           if (audioParsed.encrypted && /^#EXT-X-KEY:(?:[^\r\n]*,)?METHOD=AES-128(?:,|$)/m.test(audioText)) {
             // Raw concat would produce ciphertext, not a readable audio input.
             // Keep the key/IV/sequence metadata and let the HLS demuxer prepare
@@ -1348,6 +1405,16 @@ async function runDashJob(jobKey, url) {
   const parsed = L.parseMpdSegments(mpdText, url);
   if (!parsed.tracks.length) throw new Error('MPDを解析できませんでした');
 
+  // Same referer replay as HLS: the init and media segments are fetched by the
+  // offscreen document straight from the CDN the manifest points at.
+  await ensurePlayerReferer(
+    oneUrlPerHost([url].concat(parsed.tracks.reduce(function (all, t) {
+      return all.concat([t.initUrl]).concat(t.segments.map(function (s) { return s.url; }));
+    }, []))),
+    job.pageUrl,
+    null
+  );
+
   let track = null;
   if (job.dashEntry != null) {
     track = parsed.tracks.find(function (t) { return t.entry === job.dashEntry; }) || null;
@@ -1423,6 +1490,7 @@ async function runYtMuxJob(jobKey, item) {
   job.mode = 'mux';
   job.ext = 'mp4';
 
+  await ensurePlayerReferer([videoUrl, audioUrl], item.pageUrl, item.headers);
   const vResp = await makeBlobUrlFromRemote(videoUrl, 'video/mp4', hdrs);
   job.total = 2; job.done = 1;
   const aResp = await makeBlobUrlFromRemote(audioUrl, 'audio/mp4', headersFor(audioUrl, hdrs, item.url));
@@ -1634,6 +1702,13 @@ function onSendHeaders(details) {
     const key = L.itemKey(url);
     if (!key) return;
     capturedReqHeaders.set(key, keep);
+    // Referer and Origin are forbidden fetch() header names, so the value the
+    // player's own request carried cannot be replayed through `headers` at all;
+    // it has to be applied by a declarativeNetRequest rule. Index it per host
+    // here, where we still know which request the value came from.
+    try {
+      if (globalThis.MediaSniperRefererRules) globalThis.MediaSniperRefererRules.rememberPlayerHeaders(url, keep);
+    } catch (e) { /* never break browsing */ }
     if (capturedReqHeaders.size > CAPTURED_HEADERS_MAX) {
       const first = capturedReqHeaders.keys().next().value;
       capturedReqHeaders.delete(first);
@@ -1699,6 +1774,39 @@ function hasAuthenticatedHeaders(headers) {
     if (/^(?:referer|origin|authorization)$/i.test(name) && headers[name]) return true;
   }
   return false;
+}
+
+// Give the requests we are about to make the Referer the page's own player used
+// for that host (or the one its frame would have sent). A fetch header cannot
+// carry Referer/Origin at all, so this installs a declarativeNetRequest session
+// rule instead - and it has to finish before the first request leaves, which is
+// why every caller awaits it rather than firing it off.
+async function ensurePlayerReferer(urls, pageUrl, headers) {
+  const api = globalThis.MediaSniperRefererRules;
+  if (!api || typeof api.ensure !== 'function') return [];
+  try {
+    return await api.ensure(api.entriesFor(urls, pageUrl, headers));
+  } catch (e) {
+    // A rule we cannot install is not a reason to fail the download: the
+    // request goes out exactly as it did before this existed.
+    return [];
+  }
+}
+
+// One URL per host keeps the rule work bounded for a playlist with thousands of
+// segments: a rule is per host, so the first segment of each host is enough.
+function oneUrlPerHost(urls) {
+  const seen = new Set();
+  const out = [];
+  for (const url of urls || []) {
+    if (!url) continue;
+    let host = null;
+    try { host = new URL(String(url)).hostname.toLowerCase(); } catch (e) { host = null; }
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    out.push(url);
+  }
+  return out;
 }
 
 function enrichFromCapture(item) {
@@ -1772,9 +1880,20 @@ function onResponseStarted(details) {
     // manifests carrying an /hls/ path get routed to the wrong pipeline.
     const isHls = kind === 'hls' || (!kind && L.looksLikeHlsUrl(url));
 
+    // The frame that reported the media is what the browser would use as the
+    // referer, and it is available here rather than inside the parse callbacks.
+    const observedPageUrl = details.initiator || details.url;
+
     if (isHls) {
       // validate playlist text (SW fetch carries cookies thanks to host perms,
-      // plus any headers the player itself sent for this URL)
+      // plus any headers the player itself sent for this URL). A hotlink-gated
+      // CDN answers 403 to this fetch without the player's own referer, which
+      // would cost us the parse (duration/size in the popup) - so the rule goes
+      // in before the request, and the download that follows reuses it.
+      // The rule is installed for the parse, but the parse must not depend on it:
+      // item registration is the product here, and an unavailable rules API (or a
+      // rejected install) would otherwise cost us the item itself.
+      ensurePlayerReferer([url], observedPageUrl, headersFor(url)).catch(function () {});
       fetch(url, { credentials: 'include', headers: headersFor(url) }).then(function (res) {
         if (!res.ok) return null;
         return boundedResponseText(res, L.MAX_HLS_PLAYLIST_CHARS);
@@ -1817,6 +1936,10 @@ function onResponseStarted(details) {
       // Enumerate the MPD's tracks (video renditions + audio) as
       // separate items. ffmpeg downloads one track per job — concurrent
       // adaptation-set fetches deadlock jsfetch, so no combined v+a here.
+      // The rule is installed for the parse, but the parse must not depend on it:
+      // item registration is the product here, and an unavailable rules API (or a
+      // rejected install) would otherwise cost us the item itself.
+      ensurePlayerReferer([url], observedPageUrl, headersFor(url)).catch(function () {});
       fetch(url, { credentials: 'include', headers: headersFor(url) }).then(function (res) {
         if (!res.ok) return null;
         return boundedResponseText(res, L.MAX_HLS_PLAYLIST_CHARS);

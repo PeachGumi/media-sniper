@@ -12,6 +12,9 @@ importScripts('site-access.js');
 // can fetch it; this names the missing host instead of failing with a bare
 // "Failed to fetch".
 importScripts('host-access.js');
+// Replays the player's own Referer on our media requests (a fetch header cannot
+// carry it; a declarativeNetRequest session rule can).
+importScripts('referer-rules.js');
 importScripts('security-bootstrap.js');
 MediaSniperSecurityBootstrap.install(chrome);
 importScripts('security-guard.js');

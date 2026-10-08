@@ -32,6 +32,7 @@ const includes = [
   'src/direct-media-guard.js',
   'src/site-access.js',
   'src/host-access.js',
+  'src/referer-rules.js',
   'src/install.js',
   'src/security-bootstrap.js',
   'src/security-guard.js',

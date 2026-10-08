@@ -975,8 +975,12 @@ async function run() {
   }, { tab: { id: 8 } });
   ok(queuedBehindLive && queuedBehindLive.started, 'VOD behind a live recording is accepted');
   await settle();
-  eq(chrome.__ffmpegRuns.filter(function (r) { return /after-live/.test(r.url); }).length, 0,
-    'global media serializer waits for live FFmpeg to stop');
+  const queuedVodRuns = function () {
+    return chrome.__ffmpegRuns.filter(function (r) {
+      return /after-live/.test(String(r.jobId || '') + ' ' + String(r.url || ''));
+    });
+  };
+  eq(queuedVodRuns().length, 0, 'global media serializer waits for live FFmpeg to stop');
   const queuedLiveJobs = await send(chrome, { type: 'ms-get-jobs' });
   const queuedAfterLive = queuedLiveJobs.jobs.find(function (job) { return job.title === 'After Live'; });
   eq(queuedAfterLive && queuedAfterLive.status, 'queued', 'VOD behind live remains visibly queued');
@@ -987,8 +991,15 @@ async function run() {
   const stopResp = await send(chrome, { type: 'ms-hls-stop', url: 'https://cdn.example.com/live.m3u8' });
   ok(stopResp && stopResp.ok, 'stop acknowledged');
   await settle();
-  ok(chrome.__ffmpegRuns.some(function (r) { return /after-live/.test(r.url); }),
-    'queued VOD starts after live FFmpeg stops');
+  ok(queuedVodRuns().length > 0, 'queued VOD starts after live FFmpeg stops');
+  // The variant URI must be fetched exactly as the master wrote it: carrying the
+  // master's query onto the variant is refused (403) by hosts whose token is
+  // signed for the master's path.
+  const variantFetches = chrome.__swFetchLog.filter(function (u) { return /\/live\/media\.m3u8/.test(u); });
+  ok(variantFetches.some(function (u) { return u === 'https://cdn.example.com/live/media.m3u8'; }),
+    'variant fetched as the master wrote it');
+  ok(!variantFetches.some(function (u) { return /after-live=1/.test(u); }),
+    'the master query is not carried onto the variant by default');
   liveStatus = await send(chrome, { type: 'ms-hls-status', url: 'https://cdn.example.com/live.m3u8' });
   eq(liveStatus.status, 'downloading', 'live job downloading after stop');
   const stoppedGlobal = await send(chrome, { type: 'ms-get-jobs' });
@@ -996,6 +1007,30 @@ async function run() {
   eq(stoppedJob && stoppedJob.live, false, 'stopped live job no longer offers a second Stop action');
   const liveQ = await send(chrome, { type: 'ms-queue-status' });
   ok(liveQ.queue.some(function (q) { return q.filename.indexOf('Live Show') >= 0 && q.filename.endsWith('.mp4'); }), 'live recording saved as mp4');
+  ctxRef.fetch = origFetch;
+
+  // --- 15c. master whose variant only answers with the carried query --------
+  // The mirror image of 15: here the CDN refuses the plain variant URI and
+  // accepts the master's query, so the retry has to carry it. Without that
+  // fallback the variant fetch dies as "http 403".
+  ctxRef.fetch = function (url, opts) {
+    if (/\/live\/media\.m3u8/.test(url) && url.indexOf('carry=1') === -1) {
+      return Promise.resolve({ ok: false, status: 403, text: function () { return Promise.resolve(''); } });
+    }
+    return origFetch(url, opts);
+  };
+  const carryResp = await send(chrome, {
+    type: 'ms-hls-download', url: 'https://cdn.example.com/live/master.m3u8?carry=1', title: 'Carried Token'
+  }, { tab: { id: 9 } });
+  ok(carryResp && carryResp.started, 'download from a token-carrying master is accepted');
+  await settle();
+  ok(chrome.__swFetchLog.some(function (u) { return u === 'https://cdn.example.com/live/media.m3u8'; }),
+    'plain variant URI tried first even when it fails');
+  ok(chrome.__swFetchLog.some(function (u) { return u === 'https://cdn.example.com/live/media.m3u8?carry=1'; }),
+    'the master query is retried when the CDN refuses the plain URI');
+  const carryJobs = await send(chrome, { type: 'ms-get-jobs' });
+  const carryJob = carryJobs.jobs.find(function (job) { return job.title === 'Carried Token'; });
+  ok(carryJob && carryJob.status !== 'failed', 'carried-token download did not fail');
   ctxRef.fetch = origFetch;
 
   // --- 16. DASH (mpd): track enumeration + fetch-our-own segment build ------

@@ -464,6 +464,80 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
     return jsfetch + ':' + resolved;
   }
 
+  // The ffmpeg HLS demuxer refuses any segment URL whose extension is not in
+  // its compiled allowed_segment_extensions list ("URL ... is not in
+  // allowed_segment_extensions ... Error opening input: Invalid data found when
+  // processing input"), and masked extensions are a normal shape on streaming
+  // CDNs: hianime's segments are served as .jpg/.html/.js/.css/.txt/.png/.webp.
+  // Nothing about those URLs can be changed server-side (they may be signed),
+  // so the extension is added where the demuxer looks and nowhere else: a
+  // fragment. The check reads the last dot of the whole URI, and a fragment is
+  // never sent to the server, so the request that leaves is byte-for-byte the
+  // one the page's own player made.
+  const HLS_DEMUXER_EXTENSIONS = new Set([
+    '3gp', 'aac', 'ac3', 'avi', 'eac3', 'flac', 'm3u8', 'm4a', 'm4v', 'm4s',
+    'mkv', 'mov', 'mp4', 'mpeg', 'mpg', 'mp3', 'ogg', 'ogv', 'ts', 'webm',
+    'wav', 'webvtt',
+  ]);
+  const URI_LINE = /^(?!\s*#)(\S+)\s*$/;
+  const MAP_TAG = /^#EXT-X-MAP:/i;
+
+  // Mirrors av_match_ext, which is what the demuxer's check uses: the extension
+  // is what follows the LAST dot anywhere in the URI. Reading it the same way is
+  // what makes the fragment suffix work - and makes this idempotent, because a
+  // URI that already ends in `#.ts` reports "ts".
+  function demuxerExtension(uri) {
+    const text = String(uri || '');
+    const dot = text.lastIndexOf('.');
+    if (dot < 0) return '';
+    let out = '';
+    for (let i = dot + 1; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (!/[0-9a-zA-Z]/.test(ch)) break;
+      out += ch.toLowerCase();
+    }
+    return out;
+  }
+
+  function demuxerSafeUri(uri, suffix) {
+    const text = String(uri || '');
+    if (!text) return uri;
+    // data:/blob:/crypto+ URIs carry their payload in the string itself (an
+    // AES-128 key can be one), so nothing may be appended to them.
+    const schemeMatch = text.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : null;
+    if (scheme && scheme !== 'http' && scheme !== 'https' && scheme !== 'jsfetch') return uri;
+    if (HLS_DEMUXER_EXTENSIONS.has(demuxerExtension(text))) return uri;
+    return text + '#' + suffix;
+  }
+
+  function hlsDemuxerSafePlaylist(text, options) {
+    const source = String(text || '');
+    if (!source) return { text: source, rewritten: 0 };
+    // An fMP4 playlist's segments are not TS; name the suffix after the shape
+    // the playlist itself declares (EXT-X-MAP = init segment present).
+    const suffix = (options && options.suffix) || (/^#EXT-X-MAP/mi.test(source) ? '.m4s' : '.ts');
+    let rewritten = 0;
+    const out = String(source).split(/\r?\n/).map(function (line) {
+      const uriLine = line.match(URI_LINE);
+      if (uriLine) {
+        const safe = demuxerSafeUri(uriLine[1], suffix);
+        if (safe !== uriLine[1]) { rewritten++; return line.replace(uriLine[1], safe); }
+        return line;
+      }
+      // Only EXT-X-MAP's URI is a segment the demuxer opens; a key URI (which
+      // can be a data: URI) must be handed over exactly as the site wrote it.
+      if (!MAP_TAG.test(line)) return line;
+      return line.replace(/URI="([^"]*)"/g, function (whole, uri) {
+        const safe = demuxerSafeUri(uri, suffix);
+        if (safe === uri) return whole;
+        rewritten++;
+        return 'URI="' + safe + '"';
+      });
+    });
+    return { text: out.join('\n'), rewritten: rewritten };
+  }
+
   function rewriteHlsUrisAbs(text, baseUrl, scheme) {
     if (!text || !baseUrl) return { text: String(text || ''), rewritten: 0 };
     const lines = String(text).split(/\r?\n/);
@@ -490,6 +564,16 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
 
   function hlsVariantKey(variant) {
     return variant && variant.url ? itemKey(String(variant.url)) : '';
+  }
+
+  // The same rendition can be named with or without the master's query string
+  // (a token the master carried and the variant URI did not), so a selection
+  // that travelled through the popup has to be matched on the path.
+  function hlsVariantPathKey(url) {
+    try {
+      const u = new URL(String(url));
+      return u.origin + u.pathname;
+    } catch (e) { return String(url || ''); }
   }
 
   function resolutionArea(resolution) {
@@ -1007,6 +1091,7 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
     normalizeHlsVariants: normalizeHlsVariants,
     mergeHlsVariants: mergeHlsVariants,
     hlsVariantKey: hlsVariantKey,
+    hlsVariantPathKey: hlsVariantPathKey,
     hlsVariantLabel: hlsVariantLabel,
     pickBestVariant: pickBestVariant,
     selectedHlsVariant: selectedHlsVariant,
@@ -1022,6 +1107,7 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
     playlistDuration: playlistDuration,
     isDedicatedSite: isDedicatedSite,
     rewriteHlsUrisAbs: rewriteHlsUrisAbs,
+    hlsDemuxerSafePlaylist: hlsDemuxerSafePlaylist,
     isConcretePageDataUrl: isConcretePageDataUrl,
     parseMpdTracks: parseMpdTracks,
     parseMpdSegments: parseMpdSegments,

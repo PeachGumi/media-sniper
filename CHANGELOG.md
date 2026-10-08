@@ -16,6 +16,50 @@
 - 暗号化別音声の受け渡し、直列処理、OPFSなしの代替経路、失敗・中止時の後片付けを確認する回帰テスト。
 - 映像と音声で異なる鍵を使い、音声のIVをメディアシーケンスから導出する実WASM用HLSフィクスチャ。
 
+## v0.13.8 (2026-09-28)
+
+### Fixed
+
+- Downloads from a CDN that **checks the Referer** ended as `http 403`. That is
+  the normal shape on streaming hosts: hianime's `fetch.nexabloom.top` serves a
+  playlist only to a request carrying exactly `Referer: https://megaplay.buzz/`
+  (the embed player's own origin) and answers 403 to no referer, to the top
+  page's origin and to any other host. Neither `fetch()` nor
+  `chrome.downloads` can send that header - `Referer` and `Origin` are on the
+  fetch forbidden list, so the request left with an empty `Referer`. The worker
+  now replays the player's own referer through a **`declarativeNetRequest`
+  session rule** (new permission, documented in docs/PERMISSIONS.md), scoped to
+  the media host, to extension-initiated requests and to the media resource
+  types. The value is the one the player's captured request used for that host;
+  without a capture it is derived from the frame that reported the media (its
+  origin when the media is cross-origin, which is what the browser itself would
+  send).
+- Segments served under a **masked extension** (`.jpg`, `.html`, `.js`, `.png` -
+  what that same CDN does) were refused by ffmpeg's HLS demuxer: "URL ... is not
+  in allowed_segment_extensions", which surfaces as
+  `Error opening input: Invalid data found when processing input`. The playlist
+  handed to ffmpeg now carries an accepted extension as a *fragment* on those
+  URIs (`...seg-1-f1-v1-a1.jpg#.ts`); the fragment never reaches the server, so
+  the request that leaves is the one the page's own player made. URIs whose
+  extension ffmpeg already accepts, AES key URIs and `data:` URIs are untouched.
+
+- A **master playlist's query string was carried onto its variant URIs**, which
+  some CDNs refuse: their token is signed for the master's path, so the variant
+  answered `http 403` while the same URL without the query answered 200 - and the
+  page's own player requests the variant with no query at all. The variant is now
+  fetched exactly as the master wrote it, and the carried query is only the retry
+  when that first attempt is answered 401/403 (hosts that need it keep working).
+  Quality selection is matched on the variant's path, so a query lost in the
+  round trip through the popup no longer drops the user's pick.
+
+### Added
+
+- `scripts/e2e_referer_gated_test.py`: a hermetic browser E2E with a referer-gated
+  cross-origin fixture whose segments are served as `.jpg`. It pins the whole
+  chain (bare request 403 -> rule installed -> full HLS download saved as a real
+  MP4 -> the media server logging the page's referer on playlist and segment).
+- `test/referer-rules.test.js` and `test/hls-demuxer-extensions.test.js`.
+
 
 ## v0.13.6 (2026-09-16)
 
