@@ -154,7 +154,15 @@
     // page immediately and make sure a detector exists in the new document.
     if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onUpdated) {
       chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
-        if (!changeInfo || !changeInfo.url) return;
+        if (!changeInfo) return;
+        // A new document can have the same URL (reload/back-forward restore).
+        // Clear only detected media; download/job maps remain independent.
+        if (changeInfo.status === 'loading' && state.itemsByTab.has(tabId)) {
+          state.itemsByTab.delete(tabId);
+          try { if (typeof persistItems === 'function') persistItems(); } catch (_) {}
+          try { if (typeof updateBadge === 'function') updateBadge(tabId); } catch (_) {}
+        }
+        if (!changeInfo.url) return;
         const next = parseUrl(changeInfo.url);
         if (!next) return;
         state.pageMeta.set(tabId, {

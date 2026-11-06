@@ -230,19 +230,20 @@
     } catch (e) { if (after) after(); }
   }
 
-  if (topFrame) {
-    let lastHref = String(location.href || '');
-    sendMeta();
+  let lastHref = String(location.href || '');
+  function checkNavigation(after) {
+    const done = typeof after === 'function' ? after : function () {};
+    if (!topFrame) { done(); return; }
+    let next = '';
+    try { next = String(location.href || ''); } catch (_) { done(); return; }
+    if (!next || next === lastHref) { done(); return; }
+    lastHref = next;
+    // Reset page identity before scanning or sending the new route's media.
+    sendNavigation(function () { requestDomScan(); done(); });
+  }
 
-    function checkNavigation() {
-      let next = '';
-      try { next = String(location.href || ''); } catch (_) { return; }
-      if (!next || next === lastHref) return;
-      lastHref = next;
-      // The background updates page identity (and clears stale items) before
-      // the forced DOM scan can report media for the new SPA route.
-      sendNavigation(requestDomScan);
-    }
+  if (topFrame) {
+    sendMeta();
 
     window.addEventListener('popstate', checkNavigation, true);
     window.addEventListener('hashchange', checkNavigation, true);
@@ -264,16 +265,22 @@
   function flush() {
     flushTimer = null;
     if (!pending.length) return;
-    const reported = pending.splice(0);
-    try {
-      chrome.runtime.sendMessage({ type: 'ms-report', items: reported }, function () {
-        void chrome.runtime.lastError;
-      });
-    } catch (e) { /* ignore */ }
+    const href = String(location.href || '');
+    const reported = pending.splice(0).filter(function (entry) {
+      return entry.href === href;
+    }).map(function (entry) { return entry.raw; });
+    checkNavigation(function () {
+      if (!reported.length || String(location.href || '') !== href) return;
+      try {
+        chrome.runtime.sendMessage({ type: 'ms-report', items: reported }, function () {
+          void chrome.runtime.lastError;
+        });
+      } catch (e) { /* ignore */ }
+    });
   }
 
   function queueReport(raw) {
-    pending.push(raw);
+    pending.push({ href: String(location.href || ''), raw: raw });
     if (!flushTimer) flushTimer = setTimeout(flush, 400);
   }
 

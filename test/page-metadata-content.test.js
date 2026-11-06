@@ -69,4 +69,27 @@ eq(reportMessage && reportMessage.items[0], {
 }, 'content keeps compact metadata fields');
 ok(!reportMessage || reportMessage.items[0].raw === undefined, 'content does not forward raw JSON');
 
+// A buffered report belongs to the URL where it was collected, not whichever
+// SPA route happens to be active when the batching timer runs.
+mediaHandler({ data: {
+  source: 'media-sniper-bridge', type: 'media',
+  url: 'https://cdn.test/stale.mp4', kind: 'video', via: 'element',
+} });
+ctx.location.href = 'https://site.test/watch/2';
+const beforeNavigation = messages.length;
+timers[timers.length - 1]();
+eq(messages.slice(beforeNavigation).some((m) => m.type === 'ms-report'), false,
+  'old-route buffered media is discarded after SPA navigation');
+mediaHandler({ data: {
+  source: 'media-sniper-bridge', type: 'media',
+  url: 'https://cdn.test/current.mp4', kind: 'video', via: 'element',
+} });
+timers[timers.length - 1]();
+const afterNavigation = messages.slice(beforeNavigation);
+const navIndex = afterNavigation.findIndex((m) => m.type === 'ms-navigation');
+const reportIndex = afterNavigation.findIndex((m) => m.type === 'ms-report');
+ok(navIndex >= 0 && reportIndex > navIndex, 'new route is reset before its first media batch');
+eq(afterNavigation[reportIndex] && afterNavigation[reportIndex].items.map((it) => it.url),
+  ['https://cdn.test/current.mp4'], 'only current-route media is reported');
+
 report('page-metadata-content');

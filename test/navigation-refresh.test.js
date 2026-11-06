@@ -93,6 +93,15 @@ const source = fs.readFileSync(path.join(__dirname, '../src/navigation-refresh.j
   tabUpdatedListeners[0](7, { url: 'https://a.test/full-page' }, { id: 7, title: 'full page', url: 'https://a.test/full-page' });
   eq(state.pageMeta.get(7).url, 'https://a.test/full-page', 'full navigation stores new page identity');
   eq(state.itemsByTab.has(7), false, 'full navigation clears stale media immediately');
+
+  const runningJob = { status: 'running', url: 'https://cdn.test/old.m3u8' };
+  state.hlsJobs = new Map([['running', runningJob]]);
+  state.itemsByTab.set(8, [{ url: 'https://cdn.test/other.mp4' }]);
+  state.itemsByTab.set(7, [{ url: 'https://cdn.test/full-page.mp4' }]);
+  tabUpdatedListeners[0](7, { status: 'loading' }, { id: 7, url: 'https://a.test/full-page' });
+  eq(state.itemsByTab.has(7), false, 'same-URL reload clears previous document media');
+  eq(state.itemsByTab.has(8), true, 'reload leaves other tabs untouched');
+  eq(state.hlsJobs.get('running'), runningJob, 'navigation leaves running download job untouched');
 }
 
 report('navigation-refresh');
