@@ -10,6 +10,8 @@ let activeJobs = [];
 let activeDownloads = [];
 let jobs = [];
 let jobsRequestSequence = 0;
+const jobRows = new Map();
+let emptyJobsRow = null;
 const hlsTimers = new Map();
 let saveOperationSequence = 0;
 let activeSaveCount = 0;
@@ -100,72 +102,129 @@ function jobProgress(job) {
   return { text: t('queuedStatus'), value: 0, max: 0 };
 }
 
+function createJobRow(job, needsHosts) {
+  const row = document.createElement('div');
+  row.className = 'job';
+  row.dataset.jobId = job.id;
+  const head = document.createElement('div');
+  head.className = 'job-head';
+  const badge = document.createElement('span');
+  badge.className = 'badge ' + (job.type === 'media' ? 'hls' : 'video');
+  badge.textContent = job.type === 'media' ? 'JOB' : 'DL';
+  const info = document.createElement('div');
+  info.className = 'info';
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = job.title || job.filename || 'Media';
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = t('jobTab', [String(job.tabId == null ? '?' : job.tabId)]);
+  info.appendChild(name);
+  info.appendChild(meta);
+  head.appendChild(badge);
+  head.appendChild(info);
+  if (job.live) {
+    const stop = document.createElement('button');
+    stop.textContent = t('stop');
+    stop.addEventListener('click', function () {
+      stop.disabled = true;
+      stop.textContent = t('stopping');
+      chrome.runtime.sendMessage({ type: 'ms-hls-stop', jobKey: job.jobKey }, function (resp) {
+        const error = chrome.runtime.lastError;
+        stop.disabled = false;
+        stop.textContent = t('stop');
+        if (error || !resp || resp.ok === false) {
+          setStatus(t('failedPrefix', [resp?.error || error?.message || t('noResponse')]), true);
+        }
+        loadJobs();
+      });
+    });
+    head.appendChild(stop);
+  }
+  const state = document.createElement('div');
+  state.className = 'job-state';
+  const progress = document.createElement('progress');
+  progress.className = 'action-progress';
+  progress.setAttribute('aria-label', name.textContent);
+  row.appendChild(head);
+  row.appendChild(state);
+  row.appendChild(progress);
+  if (typeof job.jobKey === 'string' && /^https?:/i.test(job.jobKey)) {
+    const thumb = document.createElement('img');
+    thumb.className = 'thumb';
+    thumb.alt = '';
+    thumb.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+    loadThumbnail({ key: job.itemKey || job.jobKey, url: job.jobKey, tabId: job.tabId }, thumb);
+    row.appendChild(thumb);
+  }
+  if (needsHosts) {
+    addHostAccessButton(row, needsHosts, function () {
+      retryJobHostAccess(job.jobKey, loadJobs);
+    });
+  }
+  return { row, state, progress };
+}
+
 function renderJobs() {
   const list = $('#jobsList');
-  list.textContent = '';
-  $('#jobsCount').textContent = jobs.length ? String(jobs.length) : '';
+  const count = $('#jobsCount');
+  const countText = jobs.length ? String(jobs.length) : '';
+  if (count.textContent !== countText) count.textContent = countText;
+
+  const ids = new Set(jobs.map(job => job.id));
+  for (const [id, entry] of jobRows) {
+    if (ids.has(id)) continue;
+    entry.row.remove();
+    jobRows.delete(id);
+  }
   if (!jobs.length) {
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.textContent = t('emptyJobs');
-    list.appendChild(empty);
+    if (!emptyJobsRow) {
+      emptyJobsRow = document.createElement('div');
+      emptyJobsRow.className = 'empty';
+      emptyJobsRow.textContent = t('emptyJobs');
+      list.appendChild(emptyJobsRow);
+    }
     return;
   }
-  for (const job of jobs) {
-    const row = document.createElement('div');
-    row.className = 'job';
-    row.dataset.jobId = job.id;
-    const head = document.createElement('div');
-    head.className = 'job-head';
-    const badge = document.createElement('span');
-    badge.className = 'badge ' + (job.type === 'media' ? 'hls' : 'video');
-    badge.textContent = job.type === 'media' ? 'JOB' : 'DL';
-    const info = document.createElement('div');
-    info.className = 'info';
-    const name = document.createElement('div');
-    name.className = 'name';
-    name.textContent = job.title || job.filename || 'Media';
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.textContent = t('jobTab', [String(job.tabId == null ? '?' : job.tabId)]);
-    info.appendChild(name);
-    info.appendChild(meta);
-    head.appendChild(badge);
-    head.appendChild(info);
-    if (job.live) {
-      const stop = document.createElement('button');
-      stop.textContent = t('stop');
-      stop.addEventListener('click', function () {
-        stop.disabled = true;
-        chrome.runtime.sendMessage({ type: 'ms-hls-stop', jobKey: job.jobKey }, function () { loadJobs(); });
-      });
-      head.appendChild(stop);
+  if (emptyJobsRow) {
+    emptyJobsRow.remove();
+    emptyJobsRow = null;
+  }
+
+  const focused = document.activeElement;
+  jobs.forEach(function (job, index) {
+    const failed = job.status === 'failed';
+    const needsHosts = failed && job.needsHosts?.length ? job.needsHosts : null;
+    // Progress polls must not replace a focused control or restart thumbnail loading.
+    const signature = JSON.stringify([
+      job.type, job.title || job.filename, job.tabId, job.jobKey, job.itemKey, Boolean(job.live), needsHosts,
+    ]);
+    let entry = jobRows.get(job.id);
+    if (entry?.signature !== signature) {
+      if (entry) entry.row.remove();
+      entry = { ...createJobRow(job, needsHosts), signature };
+      jobRows.set(job.id, entry);
     }
-    const state = document.createElement('div');
-    state.className = 'job-state';
+
     const progressState = jobProgress(job);
-    state.textContent = progressState.text;
-    const progress = document.createElement('progress');
-    progress.className = 'action-progress';
-    setActionProgress({ _actionProgressEl: progress }, progressState.value, progressState.max, true);
-    row.appendChild(head);
-    row.appendChild(state);
-    row.appendChild(progress);
-    if (typeof job.jobKey === 'string' && /^https?:/i.test(job.jobKey)) {
-      const jobThumb = document.createElement('img');
-      jobThumb.className = 'thumb';
-      jobThumb.alt = '';
-      jobThumb.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
-      loadThumbnail({ key: job.itemKey || job.jobKey, url: job.jobKey, tabId: job.tabId }, jobThumb);
-      row.appendChild(jobThumb);
+    const text = needsHosts
+      ? progressState.text + ' ' + t('hostAccessHint', [hostsLabel(needsHosts)])
+      : progressState.text;
+    if (entry.state.textContent !== text) entry.state.textContent = text;
+    entry.state.className = failed ? 'job-state err' : 'job-state';
+    setActionProgress({ _actionProgressEl: entry.progress }, progressState.value, progressState.max, !failed);
+
+    const before = list.children[index] || null;
+    if (entry.row !== before) {
+      if (entry.row.parentElement === list && typeof list.moveBefore === 'function') {
+        list.moveBefore(entry.row, before);
+      } else {
+        list.insertBefore(entry.row, before);
+      }
     }
-    if (job.status === 'failed' && job.needsHosts && job.needsHosts.length) {
-      state.textContent = progressState.text + ' ' + t('hostAccessHint', [hostsLabel(job.needsHosts)]);
-      addHostAccessButton(row, job.needsHosts, function () {
-        retryJobHostAccess(job.jobKey, loadJobs);
-      });
-    }
-    list.appendChild(row);
+  });
+  if (focused && document.activeElement !== focused && list.contains(focused)) {
+    focused.focus({ preventScroll: true });
   }
 }
 

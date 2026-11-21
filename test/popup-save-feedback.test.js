@@ -29,7 +29,21 @@ function makeElement(tag, id) {
       },
       contains: function (name) { return String(el.className || '').split(/\s+/).indexOf(name) !== -1; },
     },
-    appendChild: function (child) { el.children.push(child); child.parentElement = el; return child; },
+    appendChild: function (child) { return el.insertBefore(child, null); },
+    insertBefore: function (child, before) {
+      if (child === before) return child;
+      child.remove();
+      el.children.splice(before ? el.children.indexOf(before) : el.children.length, 0, child);
+      child.parentElement = el;
+      return child;
+    },
+    remove: function () {
+      if (!el.parentElement) return;
+      const siblings = el.parentElement.children;
+      const index = siblings.indexOf(el);
+      if (index !== -1) siblings.splice(index, 1);
+      el.parentElement = null;
+    },
     addEventListener: function (type, fn) { listeners[type] = fn; },
     dispatch: function (type) { if (listeners[type]) listeners[type]({ target: el, preventDefault: function () {} }); },
     setAttribute: function (name, value) { el[name] = String(value); },
@@ -66,6 +80,7 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   let hlsCallback = null;
   let ytCallback = null;
   let stopCallback = null;
+  let thumbnailRequests = 0;
   let hlsState = null;
   let holdHlsStatus = false;
   const pendingHlsStatus = [];
@@ -92,7 +107,10 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
           if (holdHlsStatus) pendingHlsStatus.push(callback);
           else callback(hlsState);
         }
-        else if (message.type === 'ms-item-thumb') callback({ thumb: chrome.__thumb || null, thumbSource: chrome.__thumb ? 'frame' : null });
+        else if (message.type === 'ms-item-thumb') {
+          thumbnailRequests++;
+          callback({ thumb: chrome.__thumb || null, thumbSource: chrome.__thumb ? 'frame' : null });
+        }
         else if (message.type === 'ms-queue-status') callback({ queue: [queueState] });
         else if (callback) callback({ ok: true });
       },
@@ -192,6 +210,7 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   elements.jobsTab.dispatch('click');
   ok(allText(elements.jobsList.children[0]).indexOf('failedPrefix:conversion stopped') >= 0,
     'failed jobs remain visible with their final error');
+  eq(elements.jobsList.children[0].children[2].hidden, true, 'failure does not show an indeterminate progress bar');
 
   jobsState = [{ id: 'fallback-job', type: 'download', status: 'fallback', tabId: 77,
     title: 'Authenticated retry' }];
@@ -551,6 +570,35 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   });
   ok(jobImg, 'a media job row has a thumbnail slot');
   eq(jobImg && jobImg.src, 'data:image/jpeg;base64,JOBS', 'the job row shows the still the page produced');
+
+  jobsState = [{
+    id: 'media:recording', jobKey: 'https://cdn.example/live.m3u8', type: 'media', status: 'recording',
+    title: 'Live recording', live: true, seconds: 4, bytes: 1024, tabId: 9,
+  }, jobsState[0]];
+  ctx.loadJobs();
+  const recordingRow = elements.jobsList.children[0];
+  const stopJob = recordingRow.children[0].children[2];
+  const requestsBeforePoll = thumbnailRequests;
+  stopJob.dispatch('click');
+  eq(stopJob.textContent, 'stopping', 'Jobs shows feedback before the stop request resolves');
+
+  jobsState = [jobsState[1], { ...jobsState[0], seconds: 5 }];
+  ctx.loadJobs();
+  eq(elements.jobsList.children[1] === recordingRow, true, 'updated jobs can reorder without rebuilding their rows');
+  eq(recordingRow.children[0].children[2] === stopJob, true, 'the same Stop control survives a progress poll');
+  eq(stopJob.disabled, true, 'polling cannot re-enable a pending Stop');
+  eq(thumbnailRequests, requestsBeforePoll, 'progress polls do not request the same job thumbnails again');
+  ok(allText(recordingRow).indexOf('recordingStatus:5s') >= 0, 'the retained row still updates its progress');
+
+  stopCallback({ ok: false, error: 'Unable to stop' });
+  eq(stopJob.disabled, false, 'a rejected Stop can be retried');
+  eq(elements.status.textContent, 'failedPrefix:Unable to stop', 'a rejected Stop explains what went wrong');
+
+  jobsState = [];
+  ctx.loadJobs();
+  ctx.loadJobs();
+  eq(elements.jobsList.children.length, 1, 'when the jobs expire, only one empty state remains');
+  eq(elements.jobsList.children[0].textContent, 'emptyJobs', 'expired jobs restore the empty state');
 
   report('popup-save-feedback');
 })().catch(function (error) {
