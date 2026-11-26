@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Live-recording E2E: start recording a live HLS stream, stop it, and keep the
-partial file.
+"""Live-recording E2E: start recording a live HLS stream, stop it from the
+real Jobs-tab UI, and keep the partial file.
 
 This is the regression test for the DVR path. The reference implementation
 (VDH) interrupts a running ffmpeg with `ffmpeg_interrupt`, which the bundled
@@ -8,6 +8,14 @@ libav build does not expose at all, so stopping used to leave ffmpeg running
 until the stream ended. The fixture playlist has no EXT-X-ENDLIST and its
 sliding window keeps growing, so the recording can only finish if the stop
 actually interrupts ffmpeg.
+
+The stop is exercised exactly like a user does it: the Jobs tab is opened,
+the recording's row is found by its opaque public id namespace plus the exact
+unique title, and the visible Stop button is clicked. The click must disable
+the control synchronously (same task, before any re-render) and swap in the
+exact localized stopping label. Synthetic `ms-hls-stop` messages and artificial
+timing races (double-click, stale acks, retry) are covered by the unit suite —
+this test only proves the real user path end to end.
 
 Run directly, or through scripts/run_e2e.py with MEDIA_SNIPER_E2E_LIVE=1.
 """
@@ -24,6 +32,7 @@ import traceback
 import urllib.request
 
 from e2e_browser import macos_keychain_args
+from e2e_media_verify import decodes_clean, duration as media_duration, ffprobe_json, streams
 
 try:
     import websockets
@@ -31,8 +40,12 @@ except ImportError as exc:  # pragma: no cover - environment check
     raise SystemExit("websockets is required for E2E: pip install websockets") from exc
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_EXTENSION_ROOT = os.path.abspath(os.environ.get("MEDIA_SNIPER_EXTENSION_ROOT", REPO_ROOT))
 RECORD_SECONDS = int(os.environ.get("MEDIA_SNIPER_E2E_LIVE_SECONDS", "12"))
 STOP_DEADLINE_SECONDS = 45
+# Unique title that also pins the Jobs-row lookup: exact match, never a
+# substring, so no unrelated job can satisfy the click target.
+JOB_TITLE = "Live E2E recording"
 
 verdict = {"steps": [], "pass": False}
 
@@ -68,7 +81,7 @@ def free_port():
 def make_harness():
     dst = tempfile.mkdtemp(prefix="media-sniper-live-harness-")
     shutil.rmtree(dst)
-    shutil.copytree(REPO_ROOT, dst)
+    shutil.copytree(BASE_EXTENSION_ROOT, dst, ignore=shutil.ignore_patterns(".git", ".venv", "node_modules"))
     manifest_path = os.path.join(dst, "manifest.json")
     with open(manifest_path, encoding="utf-8") as handle:
         manifest = json.load(handle)
@@ -172,6 +185,46 @@ async def job_status(popup_ws, playlist, job_key):
     return json.loads(raw) if raw else None
 
 
+async def ffmpeg_status(sw_ws):
+    raw = await evaluate(sw_ws, """
+      chrome.runtime.sendMessage({type:'ms-offscreen-ffmpeg-status'})
+        .then(r => JSON.stringify(r || {}))
+    """, timeout=20)
+    return (json.loads(raw) if raw else None) or {}
+
+
+async def click_jobs_stop(popup_ws):
+    # The fixture title selects the row once; its opaque ID still identifies
+    # that same row after the recording appends a duration to the title.
+    raw = await evaluate(popup_ws, """
+      (async () => {
+        document.querySelector('#jobsTab').click();
+        const panel = document.querySelector('#jobsPanel');
+        const deadline = performance.now() + 8000;
+        while (!panel.hidden && performance.now() < deadline) {
+          const rows = [...panel.querySelectorAll('.job')].filter(row =>
+            /^media:j[0-9a-z]+$/.test(row.dataset.jobId) && row.querySelector('.name')?.textContent === %s);
+          const row = rows.length === 1 ? rows[0] : null;
+          const stop = row?.querySelector('.job-head button');
+          if (stop && stop.getClientRects().length && !stop.disabled &&
+              stop.textContent === chrome.i18n.getMessage('stop')) {
+            const jobId = row.dataset.jobId;
+            stop.click();
+            const immediate = stop.disabled && stop.textContent === chrome.i18n.getMessage('stopping');
+            await new Promise(r => setTimeout(r, 900));
+            const after = [...panel.querySelectorAll('.job')].find(r => r.dataset.jobId === jobId);
+            const afterStop = after?.querySelector('.job-head button');
+            return JSON.stringify({jobId, immediate,
+              after: !after ? 'removed' : !afterStop ? 'finalized' : afterStop.disabled ? 'disabled' : 'rearmed'});
+          }
+          await new Promise(r => setTimeout(r, 100));
+        }
+        return JSON.stringify({error: 'No visible, enabled Stop button for the recording'});
+      })()
+    """ % json.dumps(JOB_TITLE), timeout=15)
+    return (json.loads(raw) if raw else None) or {}
+
+
 async def main():
     browser = find_browser()
     if not browser:
@@ -228,17 +281,18 @@ async def main():
           (() => new Promise(function (resolve) {
             chrome.runtime.sendMessage({
               type: 'ms-hls-download', url: %s, kind: 'hls', tabId: %d,
-              title: 'Live E2E recording', pageUrl: %s
+              title: %s, pageUrl: %s
             }, function (response) {
               resolve(JSON.stringify({response: response || null, error: chrome.runtime.lastError ? chrome.runtime.lastError.message : null}));
             });
           }))()
-        """ % (json.dumps(playlist), tab_id, json.dumps(fixture_url)), timeout=60)
-        step("live save accepted", "started" in str(started), started)
-        try:
-            job_key = json.loads(json.loads(started)["response"])["jobKey"]
-        except Exception:
-            job_key = None
+        """ % (json.dumps(playlist), tab_id, json.dumps(JOB_TITLE), json.dumps(fixture_url)), timeout=60)
+        envelope = (json.loads(started) if started else None) or {}
+        result = envelope.get("response") or {}
+        job_key = result.get("jobKey")
+        step("live save accepted", result.get("started") is True and bool(job_key) and not envelope.get("error"), started)
+        if result.get("started") is not True or not job_key:
+            return
 
         # wait for the recording to actually run and write bytes
         deadline = time.time() + 90
@@ -273,22 +327,24 @@ async def main():
                  f"states={seen} last={json.dumps(last_job, ensure_ascii=False)[:220]}")
             return
 
-        record_started = time.time()
-        await asyncio.sleep(max(1, RECORD_SECONDS - (time.time() - record_started)))
-        recorded_seconds = time.time() - record_started
+        record_started = time.monotonic()
+        await asyncio.sleep(RECORD_SECONDS)
+        recorded_seconds = time.monotonic() - record_started
+        before = await ffmpeg_status(sw_ws)
+        step("ffmpeg is still recording this job before Stop",
+             before.get("running") is True and before.get("jobId") == job_key,
+             f"running={before.get('running')} exactJob={before.get('jobId') == job_key}")
+        stop_at = time.monotonic()
+        clicked = await click_jobs_stop(popup_ws)
+        step("visible Jobs Stop disables immediately and says stopping", clicked.get("immediate") is True, json.dumps(clicked))
+        step("Stop stays disabled until finalization",
+             clicked.get("after") in ("removed", "finalized", "disabled"), str(clicked.get("after")))
+        if not clicked.get("jobId"):
+            return
 
-        stop_ack = await evaluate(popup_ws, """
-          (() => new Promise(function (resolve) {
-            chrome.runtime.sendMessage({type: 'ms-hls-stop', url: %s, jobKey: %s},
-              function (response) { resolve(JSON.stringify(response || null)); });
-          }))()
-        """ % (json.dumps(playlist), json.dumps(job_key)), timeout=30)
-        step("stop acknowledged", "ok" in str(stop_ack), stop_ack)
-
-        stop_at = time.time()
         final = None
         stop_states = []
-        while time.time() - stop_at < STOP_DEADLINE_SECONDS:
+        while time.monotonic() - stop_at < STOP_DEADLINE_SECONDS:
             job = await job_status(popup_ws, playlist, job_key)
             label = "none" if not job else "%s/%s" % (job.get("status"), job.get("bytes"))
             if not stop_states or stop_states[-1] != label:
@@ -300,49 +356,57 @@ async def main():
                 final = job
                 break
             await asyncio.sleep(1)
-        elapsed_after_stop = time.time() - stop_at
-        step("recording stopped promptly", final is not None and elapsed_after_stop < STOP_DEADLINE_SECONDS,
+        elapsed_after_stop = time.monotonic() - stop_at
+        step("recording stopped promptly",
+             bool(final and final.get("status") in ("downloading", "complete") and final.get("live") is False)
+             and elapsed_after_stop < STOP_DEADLINE_SECONDS,
              f"status={(final or {}).get('status')} after {elapsed_after_stop:.1f}s states={stop_states[:8]}")
         step("stopped recording has no error", not (final or {}).get("error"), str((final or {}).get("error") or ""))
+        if final is not None:
+            after = await ffmpeg_status(sw_ws)
+            # Download completion releases the blob, so the offscreen policy
+            # can already have hidden the recovery result. The exact job is
+            # checked before Stop and via the terminal state and file below.
+            done = after.get("done")
+            step("ffmpeg stopped this recording after the click",
+                 after.get("running") is False and (done is None or done.get("jobId") == job_key),
+                 f"running={after.get('running')} recoveryResultPresent={done is not None}")
         if final is None:
             persisted = await evaluate(sw_ws, "chrome.storage.session.get('msActiveJobs').then(r => JSON.stringify(r.msActiveJobs || []))", timeout=30)
             global_jobs = await evaluate(sw_ws, "chrome.runtime.sendMessage({type:'ms-get-jobs'}).then(r => JSON.stringify((r && r.jobs) || []))", timeout=30)
             step("stopped job diagnostics", False,
                  f"persisted={str(persisted)[:200]} jobs={str(global_jobs)[:200]}")
 
+        filename = (final or {}).get("filename")
+        if not filename:
+            step("stopped job names its saved file", False, json.dumps(final))
+            return
+        saved = os.path.realpath(os.path.join(download_dir, filename))
+        if os.path.commonpath([saved, os.path.realpath(download_dir)]) != os.path.realpath(download_dir):
+            raise RuntimeError("recording path did not stay in the test download directory")
         download = None
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            raw = await evaluate(sw_ws,
-                "chrome.downloads.search({}).then(x => JSON.stringify(x.map(d => ({state:d.state,error:d.error,bytesReceived:d.bytesReceived,filename:d.filename}))))",
-                timeout=30)
-            rows = json.loads(raw)
-            download = next((r for r in rows if "Live E2E" in str(r.get("filename", ""))), None)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            raw = await evaluate(sw_ws, """
+                chrome.downloads.search({}).then(x => JSON.stringify(x.map(d =>
+                  ({state:d.state,error:d.error,bytesReceived:d.bytesReceived,filename:d.filename}))))
+            """, timeout=20)
+            download = next((r for r in json.loads(raw) if r.get("filename") and
+                             os.path.realpath(r["filename"]) == saved), None)
             if download and download.get("state") in ("complete", "interrupted"):
                 break
-            await asyncio.sleep(1)
-        step("partial recording reached Downloads", bool(download) and download.get("state") == "complete", json.dumps(download))
-
-        if download and download.get("state") == "complete":
-            saved = os.path.join(download_dir, os.path.basename(download["filename"]))
-            size = os.path.getsize(saved) if os.path.exists(saved) else 0
-            step("partial recording is not empty", size > 0, f"{saved} size={size}")
-            probe = shutil.which("ffprobe")
-            if probe:
-                result = subprocess.run(
-                    [probe, "-v", "error", "-show_entries", "format=duration", "-of", "json", saved],
-                    capture_output=True, text=True, timeout=120,
-                )
-                try:
-                    probed = float(json.loads(result.stdout or "{}").get("format", {}).get("duration") or 0)
-                except Exception:
-                    probed = 0
-                step("partial recording is playable",
-                     result.returncode == 0 and probed > 0,
-                     f"rc={result.returncode} duration={probed} recorded~{recorded_seconds:.0f}s err={result.stderr[:120]}")
-                step("partial duration matches the recorded window",
-                     record_started <= time.time() and 1 <= probed <= (recorded_seconds + 30),
-                     f"duration={probed} recorded={recorded_seconds:.0f}s")
+            await asyncio.sleep(0.5)
+        complete = bool(download and download.get("state") == "complete" and os.path.isfile(saved))
+        step("partial recording saved to its assigned path", complete, json.dumps(download))
+        if not complete:
+            return
+        info = ffprobe_json(saved)
+        duration = media_duration(info)
+        step("partial recording has video and audio and fully decodes",
+             streams(info) == {"video": ["h264"], "audio": ["aac"]} and decodes_clean(saved),
+             f"streams={streams(info)}")
+        step("partial duration matches the recorded window", 1 <= duration <= recorded_seconds + 30,
+             f"duration={duration:.3f}s after waiting {recorded_seconds:.1f}s for live input")
 
         verdict["pass"] = all(item["ok"] for item in verdict["steps"])
     finally:

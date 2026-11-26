@@ -12,6 +12,9 @@ let jobs = [];
 let jobsRequestSequence = 0;
 const jobRows = new Map();
 let emptyJobsRow = null;
+// Keep Stop disabled through finalization, even if progress still says recording.
+// The attempt identity makes late callbacks from an older click inert.
+const stoppingJobs = new Map();
 const hlsTimers = new Map();
 let saveOperationSequence = 0;
 let activeSaveCount = 0;
@@ -123,20 +126,33 @@ function createJobRow(job, needsHosts) {
   info.appendChild(meta);
   head.appendChild(badge);
   head.appendChild(info);
+  let stop = null;
   if (job.live) {
-    const stop = document.createElement('button');
-    stop.textContent = t('stop');
+    stop = document.createElement('button');
+    const stoppingNow = stoppingJobs.get(job.id);
+    stop.textContent = stoppingNow ? t('stopping') : t('stop');
+    stop.disabled = !!stoppingNow;
     stop.addEventListener('click', function () {
+      const existing = stoppingJobs.get(job.id);
+      // The one intentional re-arm is an explicit stop failure; a second click
+      // before it resolves is noise, and so is a click while an ack is pending.
+      if (existing && existing.jobKey === job.jobKey) return;
+      const entry = { jobKey: job.jobKey };
+      stoppingJobs.set(job.id, entry);
       stop.disabled = true;
       stop.textContent = t('stopping');
       chrome.runtime.sendMessage({ type: 'ms-hls-stop', jobKey: job.jobKey }, function (resp) {
         const error = chrome.runtime.lastError;
-        stop.disabled = false;
-        stop.textContent = t('stop');
-        if (error || !resp || resp.ok === false) {
-          setStatus(t('failedPrefix', [resp?.error || error?.message || t('noResponse')]), true);
-        }
         loadJobs();
+        const current = stoppingJobs.get(job.id);
+        if (current !== entry) return; // superseded retry or already-finished job
+        if (!error && resp?.ok === true) return;
+        stoppingJobs.delete(job.id);
+        const currentStop = jobRows.get(job.id)?.stop;
+        if (!currentStop) return;
+        currentStop.disabled = false;
+        currentStop.textContent = t('stop');
+        setStatus(t('failedPrefix', [resp?.error || error?.message || t('noResponse')]), true);
       });
     });
     head.appendChild(stop);
@@ -149,20 +165,12 @@ function createJobRow(job, needsHosts) {
   row.appendChild(head);
   row.appendChild(state);
   row.appendChild(progress);
-  if (typeof job.jobKey === 'string' && /^https?:/i.test(job.jobKey)) {
-    const thumb = document.createElement('img');
-    thumb.className = 'thumb';
-    thumb.alt = '';
-    thumb.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
-    loadThumbnail({ key: job.itemKey || job.jobKey, url: job.jobKey, tabId: job.tabId }, thumb);
-    row.appendChild(thumb);
-  }
   if (needsHosts) {
     addHostAccessButton(row, needsHosts, function () {
       retryJobHostAccess(job.jobKey, loadJobs);
     });
   }
-  return { row, state, progress };
+  return { row, state, progress, stop, thumb: null };
 }
 
 function renderJobs() {
@@ -176,6 +184,7 @@ function renderJobs() {
     if (ids.has(id)) continue;
     entry.row.remove();
     jobRows.delete(id);
+    stoppingJobs.delete(id);
   }
   if (!jobs.length) {
     if (!emptyJobsRow) {
@@ -193,17 +202,34 @@ function renderJobs() {
 
   const focused = document.activeElement;
   jobs.forEach(function (job, index) {
+    if (!job.live) stoppingJobs.delete(job.id);
     const failed = job.status === 'failed';
     const needsHosts = failed && job.needsHosts?.length ? job.needsHosts : null;
     // Progress polls must not replace a focused control or restart thumbnail loading.
     const signature = JSON.stringify([
-      job.type, job.title || job.filename, job.tabId, job.jobKey, job.itemKey, Boolean(job.live), needsHosts,
+      job.type, job.title || job.filename, job.tabId, job.jobKey, Boolean(job.live), needsHosts,
     ]);
     let entry = jobRows.get(job.id);
     if (entry?.signature !== signature) {
+      const thumb = entry?.thumb;
       if (entry) entry.row.remove();
       entry = { ...createJobRow(job, needsHosts), signature };
+      if (thumb) {
+        entry.thumb = thumb;
+        entry.row.appendChild(thumb);
+      }
       jobRows.set(job.id, entry);
+    }
+
+    // A still can arrive on a later poll without rebuilding the row or reloading it.
+    if (job.thumb && !entry.thumb) {
+      const thumb = document.createElement('img');
+      thumb.className = 'thumb';
+      thumb.alt = '';
+      thumb.src = job.thumb;
+      if (job.thumbSource) thumb.dataset.source = job.thumbSource;
+      entry.thumb = thumb;
+      entry.row.appendChild(thumb);
     }
 
     const progressState = jobProgress(job);
@@ -230,7 +256,11 @@ function renderJobs() {
 
 function loadJobs() {
   const sequence = ++jobsRequestSequence;
-  chrome.runtime.sendMessage({ type: 'ms-get-jobs' }, function (resp) {
+  const message = { type: 'ms-get-jobs' };
+  if (!$('#jobsPanel').hidden) {
+    message.renderedThumbnails = Array.from(jobRows.keys()).filter(id => jobRows.get(id).thumb);
+  }
+  chrome.runtime.sendMessage(message, function (resp) {
     if (sequence !== jobsRequestSequence || chrome.runtime.lastError || !resp) return;
     jobs = resp.jobs || [];
     renderJobs();

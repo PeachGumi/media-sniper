@@ -30,6 +30,7 @@ except ImportError as exc:  # pragma: no cover - environment check
     raise SystemExit("websockets is required for E2E: pip install websockets") from exc
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_EXTENSION_ROOT = os.path.abspath(os.environ.get("MEDIA_SNIPER_EXTENSION_ROOT", REPO_ROOT))
 # Two origins on the same fixture server: the page, and the "CDN" the poster /
 # manifest live on (ungranted in the harness, like pbs.twimg.com for a tweet).
 PAGE_HOST = "127.0.0.1"
@@ -68,7 +69,10 @@ def free_port():
 def make_harness():
     dst = tempfile.mkdtemp(prefix="media-sniper-thumb-harness-")
     shutil.rmtree(dst)
-    shutil.copytree(REPO_ROOT, dst)
+    shutil.copytree(
+        BASE_EXTENSION_ROOT, dst,
+        ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__"),
+    )
     manifest_path = os.path.join(dst, "manifest.json")
     with open(manifest_path, encoding="utf-8") as handle:
         manifest = json.load(handle)
@@ -445,6 +449,97 @@ async def main():
         step("late player: a thumbnail appears after a retry",
              bool(late_rows) and all(not r.get("empty") and str(r.get("src") or "").startswith("data:image") for r in late_rows),
              json.dumps(late_rows)[:300])
+
+        # --- the Jobs tab shows the cached still for an opaque media job -----
+        # Only type:'media' jobs (HLS/DASH/mux) carry a thumbnail, and only
+        # while the Jobs tab is visible does ms-get-jobs see renderedThumbnails.
+        print("=== jobs view: cached thumbnail for an opaque media job ===", flush=True)
+        jobs_data_url = str((social_thumb or {}).get("thumb") or "")
+        jobs_video = social_video if social_video and jobs_data_url.startswith("data:image/") else None
+        step("jobs: prewarmed page still is available for the media item",
+             jobs_video is not None, "len=%d" % len(jobs_data_url))
+        if jobs_video:
+            save_raw = await evaluate(popup_ws, """
+              chrome.runtime.sendMessage({
+                type: 'ms-hls-download', url: %s, kind: %s, itemKey: %s, tabId: %s,
+                title: %s, pageUrl: %s,
+              }).then(function (r) { return JSON.stringify(r || null); })
+            """ % (json.dumps(jobs_video.get("url")), json.dumps(jobs_video.get("kind") or "hls"),
+                   json.dumps(jobs_video.get("key")), json.dumps(social_tab),
+                   json.dumps(jobs_video.get("title") or "Media"), json.dumps(social_url)), timeout=40)
+            save_resp = json.loads(save_raw) if save_raw else {}
+            step("jobs: media save started with the item key",
+                 bool(save_resp) and (save_resp.get("started") is True or save_resp.get("alreadyRunning") is True),
+                 str(save_raw)[:200])
+
+            jobs_probe = """
+              chrome.runtime.sendMessage(%s).then(function (r) {
+                return JSON.stringify((r && r.jobs) || []);
+              })
+            """
+            media_job = None
+            for _ in range(40):
+                hidden_raw = await evaluate(popup_ws, jobs_probe % "{type:'ms-get-jobs'}", timeout=20)
+                hidden_jobs = json.loads(hidden_raw) if hidden_raw else []
+                media_job = next((j for j in hidden_jobs if j.get("type") == "media"), None)
+                if media_job:
+                    break
+                await asyncio.sleep(0.5)
+            step("jobs: the media job is listed with an opaque id",
+                 bool(media_job) and str((media_job or {}).get("id", "")).startswith("media:j")
+                 and "http" not in str((media_job or {}).get("id", "")),
+                 str((media_job or {}).get("id") or "")[:120])
+            step("jobs: reading jobs without renderedThumbnails sends no image bytes",
+                 bool(media_job) and not (media_job or {}).get("thumb"), str(media_job)[:150])
+            job_row_id = (media_job or {}).get("id") or ""
+
+            # The popup does this itself: click the Jobs tab, then its poll of
+            # ms-get-jobs carries renderedThumbnails: [] because nothing is on
+            # screen yet — exactly when the worker may hand the cached still out.
+            await evaluate(popup_ws, "document.querySelector('#jobsTab').click()", timeout=20)
+            visible_raw = await evaluate(
+                popup_ws, jobs_probe % ("{type:'ms-get-jobs', renderedThumbnails:[]}"), timeout=20)
+            visible_jobs = json.loads(visible_raw) if visible_raw else []
+            visible_media = next((j for j in visible_jobs if j.get("type") == "media"), {}) or {}
+            step("jobs: ms-get-jobs attaches the cached still to the opaque job id",
+                 visible_media.get("thumb") == jobs_data_url,
+                 json.dumps({k: v for k, v in visible_media.items() if k != "thumb"})[:200])
+            step("jobs: the still is byte-identical to the one the page produced",
+                 visible_media.get("thumb") == jobs_data_url
+                 and str(visible_media.get("thumbSource") or "") == str((social_thumb or {}).get("thumbSource") or ""),
+                 str(visible_media.get("thumbSource") or "")[:60])
+
+            imgs = []
+            for _ in range(24):
+                rendered = await evaluate(popup_ws, """
+                  (() => {
+                    const rows = Array.from(document.querySelectorAll('#jobsList .job'));
+                    const imgs = rows.map(function (row) {
+                      const img = row.querySelector('img.thumb');
+                      return img ? { complete: img.complete, width: img.naturalWidth, src: img.src } : null;
+                    }).filter(Boolean);
+                    return JSON.stringify(imgs);
+                  })()
+                """, timeout=20)
+                imgs = json.loads(rendered) if rendered else []
+                if imgs and all(i.get("complete") and i.get("width", 0) > 0 for i in imgs):
+                    break
+                await asyncio.sleep(0.5)
+            step("jobs: the row renders a fully decoded image (complete, naturalWidth > 0)",
+                 bool(imgs) and all(i.get("complete") and i.get("width", 0) > 0 for i in imgs),
+                 json.dumps([{k: (v if k != "src" else str(v)[:30]) for k, v in i.items()} for i in imgs])[:300])
+            step("jobs: the rendered image is the same bytes the page produced",
+                 bool(imgs) and any(i.get("src") == jobs_data_url for i in imgs),
+                 json.dumps([len(str(i.get("src") or "")) for i in imgs])[:120])
+
+            # A later poll says the row is already rendered: the worker must not
+            # pay the bytes for the same still again.
+            dedupe_raw = await evaluate(
+                popup_ws, jobs_probe % json.dumps({"type": "ms-get-jobs", "renderedThumbnails": [job_row_id]}), timeout=20)
+            dedupe_jobs = json.loads(dedupe_raw) if dedupe_raw else []
+            dedupe_media = next((j for j in dedupe_jobs if j.get("type") == "media"), {}) or {}
+            step("jobs: an already-rendered row is not sent the still again",
+                 bool(dedupe_media) and not dedupe_media.get("thumb"), str(dedupe_media)[:150])
 
         verdict["pass"] = all(item["ok"] for item in verdict["steps"])
     finally:

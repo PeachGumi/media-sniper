@@ -616,12 +616,17 @@ function publicQueueEntry(q) {
   };
 }
 
-function publicJobs() {
+function publicJobs(renderedThumbnails) {
   const jobs = [];
-  state.hlsJobs.forEach(function (job, jobKey) {
+  // Only the visible Jobs tab needs image bytes, and even then only once per
+  // row. Budget the response; later polls deliver any remaining cached stills.
+  const rendered = Array.isArray(renderedThumbnails)
+    ? new Set(renderedThumbnails.slice(0, MAX_ITEMS_PER_TAB)) : null;
+  let thumbnailBudget = 2 * 1024 * 1024;
+  state.hlsJobs.forEach(function (job) {
     if (!job) return;
     const publicId = ensurePublicJobId(job);
-    jobs.push({
+    const entry = {
       id: 'media:' + publicId, jobKey: publicId, type: 'media', status: job.status,
       tabId: job.tabId, title: job.title || job.filename || 'Media',
       filename: job.filename || null, live: !!job.live,
@@ -631,7 +636,17 @@ function publicJobs() {
       fetches: job.fetches || 0, fetchedBytes: job.fetchedBytes || 0,
       mode: job.mode || null, error: publicError(job.error),
       needsHosts: job.needsHosts || null,
-    });
+    };
+    if (rendered && jobs.length < MAX_ITEMS_PER_TAB && !rendered.has(entry.id)
+        && job.itemKey && job.tabId != null) {
+      const cached = thumbCache.get(thumbCacheKey(job.tabId, { key: job.itemKey }));
+      if (cached?.thumb && cached.thumb.length <= thumbnailBudget) {
+        entry.thumb = cached.thumb;
+        entry.thumbSource = cached.source;
+        thumbnailBudget -= cached.thumb.length;
+      }
+    }
+    jobs.push(entry);
   });
   state.queue.forEach(function (entry) {
     if (!entry || entry.hlsUrl) return;
@@ -644,6 +659,7 @@ function publicJobs() {
       startedAt: entry.startedAt || 0, error: publicError(entry.error),
     });
   });
+
   return jobs.slice(0, MAX_ITEMS_PER_TAB);
 }
 
@@ -2120,7 +2136,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
         return entry && entry.status !== 'complete' && entry.status !== 'failed';
       });
       Promise.all(runningEntries.map(refreshDownloadProgress)).then(function () {
-        sendResponse({ jobs: publicJobs() });
+        sendResponse({ jobs: publicJobs(msg.renderedThumbnails) });
       });
       return true;
     }

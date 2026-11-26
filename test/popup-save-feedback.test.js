@@ -71,6 +71,8 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   const ids = ['status', 'count', 'list', 'mediaTab', 'jobsTab', 'mediaPanel', 'jobsPanel', 'jobsList', 'jobsCount', 'rescan', 'saveall', 'clear', 'ytdlp', 'options', 'destHint', 'accessSite', 'accessAll', 'accessClick', 'accessStatus'];
   const elements = {};
   ids.forEach(function (id) { elements[id] = makeElement('div', id); });
+  // The real markup starts on the media view: jobsPanel is hidden until the tab.
+  elements.jobsPanel.hidden = true;
   const item = { key: 'direct-1', url: 'https://cdn.example/video.mp4', kind: 'video', title: 'Direct video', size: 900000 };
   const hlsItem = { key: 'hls-1', url: 'https://cdn.example/master.m3u8', kind: 'hls', title: 'HLS video' };
   const ytItem = { key: 'yt-1', url: 'https://rr.example.googlevideo.com/video', audioUrl: 'https://rr.example.googlevideo.com/audio', kind: 'video', via: 'youtube', title: 'YouTube video' };
@@ -88,6 +90,25 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   let jobsState = [{ id: 'foreign-job', type: 'download', status: 'started', tabId: 77, title: 'Other tab video', receivedBytes: 1024, totalBytes: 4096 }];
   let holdJobs = false;
   const jobCallbacks = [];
+  // Mirrors the real worker's contract: image bytes ride along only when the
+  // visible Jobs view asks, never for a row it already rendered, and only
+  // inside the 2 MiB per-response budget. Keyed by the opaque row id.
+  const thumbLibrary = {};
+  const getJobsRequests = [];
+  function embedThumbnails(message) {
+    if (!('renderedThumbnails' in message)) return { jobs: jobsState };
+    const rendered = new Set(message.renderedThumbnails || []);
+    let budget = 2 * 1024 * 1024;
+    return {
+      jobs: jobsState.map(function (job) {
+        const cached = thumbLibrary[job.id];
+        if (!cached || rendered.has(job.id) || job.type !== 'media') return job;
+        if (cached.thumb.length > budget) return job;
+        budget -= cached.thumb.length;
+        return Object.assign({}, job, { thumb: cached.thumb, thumbSource: cached.source });
+      }),
+    };
+  }
 
   const chrome = {
     runtime: {
@@ -96,8 +117,9 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
         if (message.type === 'ms-get-settings') callback({ rootFolder: '', minSizeKb: 500, blacklist: '' });
         else if (message.type === 'ms-get-items') callback({ items: [item, hlsItem, ytItem] });
         else if (message.type === 'ms-get-jobs') {
-          if (holdJobs) jobCallbacks.push(callback);
-          else callback({ jobs: jobsState });
+          getJobsRequests.push(JSON.parse(JSON.stringify(message)));
+          if (holdJobs) jobCallbacks.push(function (resp) { callback(resp); });
+          else callback(embedThumbnails(message));
         }
         else if (message.type === 'ms-download') downloadCallback = callback;
         else if (message.type === 'ms-hls-download') hlsCallback = callback;
@@ -172,6 +194,12 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
       return;
     }
     return originalSendMessage.apply(null, arguments);
+  };
+  let stopCalls = 0;
+  const countingSendMessage = chrome.runtime.sendMessage;
+  chrome.runtime.sendMessage = function (message) {
+    if (message && message.type === 'ms-hls-stop') stopCalls++;
+    return countingSendMessage.apply(null, arguments);
   };
 
   eq(elements.jobsList.children.length, 1, 'global jobs render separately from detected media');
@@ -556,11 +584,14 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   eq(vm.runInContext('pendingHostFix', ctx), null, 'starting a new save clears the old fix');
 
   // --- a media job row shows the still too ---------------------------------
-  chrome.__thumb = 'data:image/jpeg;base64,JOBS';
+  // The integrated contract: jobs rows never call ms-item-thumb. Image bytes
+  // ride along inside ms-get-jobs responses, only while the Jobs view is
+  // visible, only for rows that do not already hold them.
+  thumbLibrary['media:jthumb1'] = { thumb: 'data:image/jpeg;base64,JOBS', source: 'poster' };
   elements.jobsTab.dispatch('click'); // the jobs view only renders while it is selected
   jobsState = [{
-    id: 'media:thumb-job', jobKey: 'https://cdn.example/hls/master.m3u8', type: 'media', status: 'complete',
-    tabId: 9, title: 'Thumbnailed job', filename: 'Thumbnailed job.mp4', itemKey: 'https://cdn.example/hls/master.m3u8',
+    id: 'media:jthumb1', jobKey: 'jthumb1', type: 'media', status: 'complete',
+    tabId: 9, title: 'Thumbnailed job', filename: 'Thumbnailed job.mp4',
   }];
   ctx.loadJobs();
   await flush(); await flush();
@@ -570,9 +601,85 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   });
   ok(jobImg, 'a media job row has a thumbnail slot');
   eq(jobImg && jobImg.src, 'data:image/jpeg;base64,JOBS', 'the job row shows the still the page produced');
+  eq(jobImg && jobImg.dataset.source, 'poster', 'the thumbnail provenance reaches the row');
+
+  // the visible poll advertised an empty rendered set first, and once the row
+  // holds the image the next poll reports exactly that opaque row id
+  ctx.loadJobs();
+  await flush(); await flush();
+  const thumbPolls = getJobsRequests.filter(function (msg) { return Array.isArray(msg.renderedThumbnails); });
+  ok(thumbPolls.length >= 2, 'visible Jobs polls advertise their rendered thumbnails');
+  ok(thumbPolls.some(function (msg) { return msg.renderedThumbnails.length === 0; }),
+    'the first visible poll renders nothing yet');
+  eq(thumbPolls[thumbPolls.length - 1].renderedThumbnails, ['media:jthumb1'],
+    'renderedThumbnails carries the opaque row id, never an itemKey or media URL');
+
+  // hidden view (media tab) sends no renderedThumbnails at all, so no bytes fly
+  elements.mediaTab.dispatch('click');
+  ctx.loadJobs();
+  await flush(); await flush();
+  const hiddenPoll = getJobsRequests[getJobsRequests.length - 1];
+  ok(!('renderedThumbnails' in hiddenPoll), 'a hidden Jobs view never sends renderedThumbnails');
+  elements.jobsTab.dispatch('click');
+
+  // no-replay: the worker answers the rendered row without bytes, and the row
+  // keeps the same image element without ever re-requesting it
+  const requestsBeforeReplay = thumbnailRequests;
+  ctx.loadJobs();
+  await flush(); await flush();
+  const imgAfterReplay = elements.jobsList.children[0].children.find(function (child) {
+    return String(child.className || '').indexOf('thumb') !== -1;
+  });
+  eq(imgAfterReplay === jobImg, true, 'an unchanged row keeps the same image element across polls');
+  eq(thumbnailRequests, requestsBeforeReplay, 'jobs rendering never calls ms-item-thumb');
+
+  // cold → late cache: a job whose still only lands in the worker cache later
+  // gains it on the existing row without any rebuild or new request
+  jobsState = [jobsState[0], {
+    id: 'media:jcold1', jobKey: 'jcold1', type: 'media', status: 'downloading',
+    tabId: 9, title: 'Late thumb job', receivedBytes: 512, totalBytes: 2048,
+  }];
+  ctx.loadJobs();
+  await flush(); await flush();
+  const coldRow = elements.jobsList.children.find(function (child) {
+    return child.dataset && child.dataset.jobId === 'media:jcold1';
+  });
+  ok(coldRow, 'the cold job renders its row');
+  const coldHasEarlyThumb = coldRow.children.some(function (child) {
+    return String(child.className || '').indexOf('thumb') !== -1;
+  });
+  eq(coldHasEarlyThumb, false, 'nothing is invented for a job the page never thumbnailed');
+  thumbLibrary['media:jcold1'] = { thumb: 'data:image/jpeg;base64,LATE', source: 'frame' };
+  ctx.loadJobs();
+  await flush(); await flush();
+  eq(elements.jobsList.children.indexOf(coldRow) !== -1, true, 'the late hit attaches to the same row');
+  const lateImg = coldRow.children.find(function (child) {
+    return String(child.className || '').indexOf('thumb') !== -1;
+  });
+  eq(lateImg && lateImg.src, 'data:image/jpeg;base64,LATE', 'the late cache hit lands on the existing row');
+  eq(thumbnailRequests, requestsBeforeReplay, 'attaching the late hit never asks the page again');
+
+  // row regeneration: a signature change rebuilds the row, but the still is
+  // carried over as the very same element — never re-requested, never re-sent
+  const rebuiltTabId = { id: 'media:jcold1', jobKey: 'jcold1', type: 'media', status: 'downloading',
+    tabId: 10, title: 'Late thumb job', receivedBytes: 768, totalBytes: 2048 };
+  jobsState = [jobsState[0], rebuiltTabId];
+  ctx.loadJobs();
+  await flush(); await flush();
+  const rebuiltRow = elements.jobsList.children.find(function (child) {
+    return child.dataset && child.dataset.jobId === 'media:jcold1';
+  });
+  ok(rebuiltRow !== coldRow, 'a signature change regenerates the row');
+  const rebuiltImg = rebuiltRow.children.find(function (child) {
+    return String(child.className || '').indexOf('thumb') !== -1;
+  });
+  eq(rebuiltImg === lateImg, true, 'row regeneration carries the same image element over');
+  eq(rebuiltImg && rebuiltImg.src, 'data:image/jpeg;base64,LATE', 'the regenerated row keeps the still');
+  eq(thumbnailRequests, requestsBeforeReplay, 'row regeneration never re-requests the still');
+  jobsState = [jobsState[0]];
 
   jobsState = [{
-    id: 'media:recording', jobKey: 'https://cdn.example/live.m3u8', type: 'media', status: 'recording',
+    id: 'media:recording', jobKey: 'jlive1', type: 'media', status: 'recording',
     title: 'Live recording', live: true, seconds: 4, bytes: 1024, tabId: 9,
   }, jobsState[0]];
   ctx.loadJobs();
@@ -593,6 +700,104 @@ function allText(el) { return (el.textContent || '') + (el.children || []).map(a
   stopCallback({ ok: false, error: 'Unable to stop' });
   eq(stopJob.disabled, false, 'a rejected Stop can be retried');
   eq(elements.status.textContent, 'failedPrefix:Unable to stop', 'a rejected Stop explains what went wrong');
+
+  // --- an acknowledged Stop stays stopped even when a stale poll re-arms it ---
+  // stopLiveRecording answers {ok:true} as soon as the abort is sent, but the
+  // job keeps live=true until ffmpeg finishes writing. Every jobs poll in that
+  // window repeats the same recording snapshot, so the row is never rebuilt —
+  // whatever the ack callback did to the button is what the user can click.
+  jobsState = [{
+    id: 'media:race-job', jobKey: 'race-job', type: 'media', status: 'recording',
+    title: 'Ack race', live: true, seconds: 8, bytes: 4096, tabId: 9,
+  }];
+  ctx.loadJobs();
+  const raceRow = elements.jobsList.children[0];
+  const raceStop = raceRow.children[0].children[2];
+  const callsBeforeRace = stopCalls;
+  raceStop.dispatch('click');
+  eq(stopCalls - callsBeforeRace, 1, 'the Jobs Stop click sends one stop request');
+  const raceAck = stopCallback;
+  raceStop.dispatch('click');
+  eq(stopCalls - callsBeforeRace, 1, 'rapid re-click does not duplicate the stop request');
+  raceAck({ ok: true });
+  eq(raceStop.disabled, true, 'an acknowledged Stop is not re-armed');
+  eq(raceStop.textContent, 'stopping', 'an acknowledged Stop keeps the stopping label');
+  jobsState = [{ ...jobsState[0], seconds: 9 }]; // ffmpeg still finalizing: identical recording shape
+  ctx.loadJobs();
+  eq(raceRow.children[0].children[2] === raceStop, true, 'the finalization poll keeps the same row');
+  eq(raceStop.disabled, true, 'a stale recording snapshot cannot re-enable an acknowledged Stop');
+  eq(raceStop.textContent, 'stopping', 'a stale recording snapshot keeps the stopping label');
+  raceStop.dispatch('click');
+  eq(stopCalls - callsBeforeRace, 1, 'finalization cannot produce a second stop request');
+  jobsState = [{ ...jobsState[0], status: 'complete', live: false, filename: 'Ack race.mp4' }];
+  ctx.loadJobs();
+  eq(elements.jobsList.children[0] !== raceRow, true, 'a finished live job rebuilds its row without the Stop control');
+  eq(elements.jobsList.children[0].children[0].children.length, 2, 'a finished job drops the Stop control');
+
+  // --- an explicit failure still re-arms for a retry; stale responses stay inert ---
+  jobsState = [{
+    id: 'media:retry-job', jobKey: 'retry-job', type: 'media', status: 'recording',
+    title: 'Retry live', live: true, seconds: 3, bytes: 1024, tabId: 9,
+  }];
+  ctx.loadJobs();
+  const retryStop = elements.jobsList.children[0].children[0].children[2];
+  retryStop.dispatch('click');
+  const firstRetryStopCallback = stopCallback;
+  firstRetryStopCallback({ ok: false, error: 'not recording yet' });
+  eq(retryStop.disabled, false, 'an explicitly rejected Stop re-arms for a retry');
+  eq(retryStop.textContent, 'stop', 'a rejected retry restores the Stop label');
+  retryStop.dispatch('click');
+  const secondRetryStopCallback = stopCallback;
+  eq(retryStop.disabled, true, 'the retried Stop is pending again');
+  firstRetryStopCallback({ ok: true });
+  eq(retryStop.disabled, true, 'a late response from the first attempt cannot override the retry');
+  secondRetryStopCallback({ ok: true });
+  eq(retryStop.disabled, true, 'an acknowledged retry stays stopped');
+  // The very same ack used to re-arm the button inside this job, so a second
+  // click reached the worker while ffmpeg was already finalizing and the
+  // belated {ok:false} surfaced as an error for a stop that had succeeded.
+  const callsBeforeDuplicate = stopCalls;
+  jobsState = [{ ...jobsState[0], status: 'complete', live: false, filename: 'Retry live.mp4' }];
+  ctx.loadJobs();
+  secondRetryStopCallback({ ok: false, error: 'job is not recording' });
+  eq(stopCalls - callsBeforeDuplicate, 0, 'the terminal job sends no extra stop requests');
+  ok(elements.status.textContent.indexOf('failedPrefix:job is not recording') !== 0,
+    'a belated duplicate-stop failure stays silent once the job finished');
+
+  // --- a stop failure re-arms the CURRENT stop even across a row rebuild ---
+  // ffmpeg finalization can flip job fields mid-stop (progress → host-failure
+  // hints, title completion), which changes the row signature and rebuilds the
+  // row while the stop request is in flight. The failure callback must re-arm
+  // the stop control the user can actually see — the rebuilt one — and the
+  // discarded row's control must stay inert.
+  jobsState = [{
+    id: 'media:rebuild-job', jobKey: 'rebuild-job', type: 'media', status: 'recording',
+    title: 'Rebuilt live', live: true, seconds: 2, bytes: 512, tabId: 9,
+  }];
+  ctx.loadJobs();
+  const preRebuildRow = elements.jobsList.children[0];
+  const preRebuildStop = preRebuildRow.children[0].children[2];
+  preRebuildStop.dispatch('click');
+  eq(preRebuildStop.textContent, 'stopping', 'the in-flight stop shows feedback');
+  const rebuildStopCallback = stopCallback;
+  jobsState = [{ ...jobsState[0], title: 'Rebuilt live (renamed)' }]; // signature change → rebuild
+  ctx.loadJobs();
+  const rebuiltStopRow = elements.jobsList.children[0];
+  ok(rebuiltStopRow !== preRebuildRow, 'the mid-stop progress poll regenerates the row');
+  const rebuiltStop = rebuiltStopRow.children[0].children[2];
+  ok(rebuiltStop !== preRebuildStop, 'the regenerated row carries its own Stop control');
+  eq(rebuiltStop.disabled, true, 'the rebuilt Stop reflects the in-flight stop');
+  eq(rebuiltStop.textContent, 'stopping', 'the rebuilt Stop keeps the stopping label');
+  rebuildStopCallback({ ok: false, error: 'ffmpeg busy' });
+  eq(rebuiltStop.disabled, false, 'a failed stop re-arms the rebuilt, current Stop control');
+  eq(rebuiltStop.textContent, 'stop', 'the rebuilt Stop is clickable for a retry');
+  eq(preRebuildStop.disabled, true, 'the discarded row control stays inert');
+  rebuiltStop.dispatch('click');
+  const rebuiltRetryCallback = stopCallback;
+  rebuiltRetryCallback({ ok: true });
+  eq(rebuiltStop.disabled, true, 'the retried rebuilt Stop stays stopped after ack');
+  jobsState = [{ ...jobsState[0], status: 'complete', live: false, filename: 'Rebuilt live.mp4' }];
+  ctx.loadJobs();
 
   jobsState = [];
   ctx.loadJobs();
