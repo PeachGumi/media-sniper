@@ -74,4 +74,42 @@ ok(included.has('src/host-access.js'), 'the host-access helper is packaged');
 ok(included.has('src/offscreen.js'), 'the offscreen document script is packaged');
 ok(included.has('popup/popup.js'), 'the popup script is packaged');
 
+// ---- require must not delete the output zip --------------------------------
+// pack.js used to unlink media-sniper.zip at module scope, before its
+// require.main guard: requiring it (as this test does) destroyed the artifact
+// without building anything. Requiring the real script again proves nothing,
+// so copy it into a sandbox tree whose root matches how pack.js resolves
+// files, plant a sentinel zip there, and require the copy.
+(function () {
+  const os = require('os');
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'pack-require-sentinel-'));
+  try {
+    fs.mkdirSync(path.join(sandbox, 'scripts'));
+    fs.copyFileSync(
+      path.join(root, 'scripts', 'pack.js'),
+      path.join(sandbox, 'scripts', 'pack.js')
+    );
+    // The include-existence check runs before the require.main guard too, so
+    // the sandbox needs placeholders or the copy exits before we can observe it.
+    for (const rel of pack.includes) {
+      const target = path.join(sandbox, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, '');
+    }
+    const sentinel = path.join(sandbox, 'media-sniper.zip');
+    const bytes = Buffer.from('existing user artifact - do not delete');
+    fs.writeFileSync(sentinel, bytes);
+
+    delete require.cache[require.resolve(path.join(sandbox, 'scripts', 'pack.js'))];
+    require(path.join(sandbox, 'scripts', 'pack.js'));
+
+    ok(fs.existsSync(sentinel), 'requiring pack.js leaves an existing zip in place');
+    if (fs.existsSync(sentinel)) {
+      eq(fs.readFileSync(sentinel).equals(bytes), true, 'requiring pack.js does not rewrite an existing zip');
+    }
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+})();
+
 report('pack-manifest');

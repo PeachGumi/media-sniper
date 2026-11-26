@@ -8,8 +8,6 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 const out = path.join(root, 'media-sniper.zip');
 
-try { fs.unlinkSync(out); } catch (e) { /* ignore */ }
-
 const includes = [
   'manifest.json',
   'LICENSE',
@@ -64,6 +62,13 @@ const includes = [
   'icons/icon48.png',
   'icons/icon128.png',
 ];
+
+// Clear the previous artifact before validating anything, but only when run
+// as a CLI: at module scope this unlink meant a bare require() deleted
+// media-sniper.zip without building anything.
+if (require.main === module) {
+  try { fs.unlinkSync(out); } catch (e) { /* ignore */ }
+}
 
 for (const f of includes) {
   const p = path.join(root, f);
