@@ -18,15 +18,29 @@ shape: ffmpeg's HLS demuxer answers "not in allowed_segment_extensions" for that
 name, so the playlist handed to ffmpeg has to carry an accepted extension as a
 fragment (the fragment never reaches the server).
 
+Ordering contract (the run is meaningless without it):
+  - the bare control fetch happens right after the service worker starts, before
+    any fixture tab exists and before any media request can be detected, so the
+    automatic referer session rule cannot exist yet (asserted empty first);
+  - the fixture page carries a <video> WITHOUT a src attribute, so loading it
+    performs no media request; detection is triggered by exactly one explicit
+    page-side fetch(), issued only after the dynamic content script
+    registration is confirmed ready (no fixed sleeps);
+  - the server checks count requests after the save is dispatched, not the
+    page's earlier detection fetch.
+
 Verified here:
-  1. the gate really rejects a bare request (control fetch from the worker: 403);
+  1. the gate really rejects a bare request (control fetch from the worker: 403,
+     with the rejection recorded server-side as a referer-less request);
   2. the real popup -> worker HLS path completes and writes a real MP4;
-  3. the media server saw the playlist AND the segment with the page's Referer,
-     i.e. the value came from the rule, not from the page;
+  3. after the save, the media server saw the playlist AND the segment with the
+     page's Referer, i.e. the value came from the rule, not from the page;
   4. the session rule that did it is scoped to this extension;
   5. the download completes even though every segment is served as .jpg.
 
 Run directly, or through scripts/run_e2e.py with MEDIA_SNIPER_E2E_REFERER=1.
+Set MEDIA_SNIPER_EXTENSION_ROOT to point the harness at a pre-packaged/patched
+extension tree instead of the checkout; the checkout remains the default.
 """
 import asyncio
 import hashlib
@@ -54,6 +68,8 @@ except ImportError as exc:  # pragma: no cover - environment check
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEGMENT_FILE = os.path.join(REPO_ROOT, "test", "fixture", "hls", "realseg0.ts")
+PLAYLIST_PATH = "/hls/refgate/index.m3u8"
+SEGMENT_PATH = "/hls/refgate/seg-1-f1-v1-a1.jpg"
 verdict = {"steps": [], "pass": False}
 media_log = []      # (path, referer) for every media request
 rejected_log = []   # (path, referer) for every 403
@@ -88,10 +104,30 @@ def find_browser():
     return None
 
 
+def same_origin(a, b):
+    def origin(url):
+        parts = urllib.parse.urlsplit(url or "")
+        defaults = {"http": 80, "https": 443}
+        port = parts.port
+        return parts.scheme, parts.hostname, defaults[parts.scheme] if port is None else port
+
+    try:
+        return bool(a and b) and origin(a) == origin(b)
+    except (KeyError, ValueError):
+        return False
+
+
 def make_harness():
+    """Copy the extension into a harness dir and overlay the loopback host
+    permission. MEDIA_SNIPER_EXTENSION_ROOT selects the source tree so a
+    packaged or pre-patched build can be E2E'd without misreading the checkout;
+    the checkout itself stays the default."""
+    src = os.environ.get("MEDIA_SNIPER_EXTENSION_ROOT") or REPO_ROOT
+    if not os.path.exists(os.path.join(src, "manifest.json")):
+        raise SystemExit(f"extension root has no manifest.json: {src}")
     dst = tempfile.mkdtemp(prefix="media-sniper-referer-harness-")
     shutil.rmtree(dst)
-    shutil.copytree(REPO_ROOT, dst, ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "media-sniper.zip"))
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "media-sniper.zip"))
     manifest_path = os.path.join(dst, "manifest.json")
     with open(manifest_path, encoding="utf-8") as handle:
         manifest = json.load(handle)
@@ -150,10 +186,13 @@ async def find_target(base, predicate, seconds=40):
     return None
 
 
+# NOTE: the <video> deliberately carries no src attribute. Loading this page
+# must perform no media request at all; detection is triggered by one explicit
+# page-side fetch() issued by the harness after the detector is confirmed ready.
 PAGE_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Referer gate fixture</title></head>
 <body><h1>referer gate</h1>
-<video id="v" src="MEDIA_PLAYLIST" controls width="320"></video>
+<video id="v" controls width="320"></video>
 </body></html>
 """
 
@@ -161,9 +200,10 @@ PAGE_HTML = """<!DOCTYPE html>
 class PageHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] == "/hls/refgate.html":
-            body = PAGE_HTML.replace("MEDIA_PLAYLIST", f"http://127.0.0.1:{MEDIA_PORT[0]}/hls/refgate/index.m3u8").encode("utf-8")
+            body = PAGE_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -175,6 +215,14 @@ class PageHandler(BaseHTTPRequestHandler):
 
 
 class MediaHandler(BaseHTTPRequestHandler):
+    def _gate_headers(self):
+        # The page-side detection fetch is cross-port, so the media server must
+        # answer CORS for the body to be readable; ACAO:* is enough because no
+        # credentials are used. no-store keeps every response out of the cache
+        # so each logged request is a real network hit.
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+
     def do_GET(self):
         path = self.path.split("?")[0]
         referer = self.headers.get("Referer")
@@ -187,6 +235,7 @@ class MediaHandler(BaseHTTPRequestHandler):
             body = b"blocked: the player's referer is required"
             self.send_response(403)
             self.send_header("Content-Type", "text/plain")
+            self._gate_headers()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -195,16 +244,18 @@ class MediaHandler(BaseHTTPRequestHandler):
             body = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000000,\nseg-1-f1-v1-a1.jpg\n#EXT-X-ENDLIST\n"
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self._gate_headers()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
-        if path.endswith("seg-1-f1-v1-a1.jpg"):
+        if path == SEGMENT_PATH:
             # Masked extension, TS bytes below it - exactly what the CDN serves.
             with open(SEGMENT_FILE, "rb") as handle:
                 body = handle.read()
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
+            self._gate_headers()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -237,12 +288,25 @@ def probe(port, path, referer=None):
         return exc.code, exc.read()[:64]
 
 
+def ffprobe_stream_summary(ffprobe, path):
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", path],
+        capture_output=True, text=True, timeout=15, check=False)
+    if result.returncode != 0:
+        raise ValueError(result.stderr.strip() or f"ffprobe exit {result.returncode}")
+    parsed = json.loads(result.stdout)
+    return {s["codec_type"] for s in parsed.get("streams", [])}, float(parsed["format"]["duration"])
+
+
 async def main():
     if not os.path.exists(SEGMENT_FILE):
         raise SystemExit(f"fixture segment missing: {SEGMENT_FILE}")
     browser = find_browser()
     if not browser:
         raise SystemExit("no Chromium browser found")
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise SystemExit("ffprobe is required to verify the saved MP4")
 
     page_server = start_server(PageHandler)
     media_server = start_server(MediaHandler)
@@ -250,14 +314,13 @@ async def main():
     MEDIA_PORT[0] = media_server.server_address[1]
     PAGE_ORIGIN[0] = f"http://127.0.0.1:{PAGE_PORT[0]}/"
     page_url = f"http://127.0.0.1:{PAGE_PORT[0]}/hls/refgate.html"
-    playlist_url = f"http://127.0.0.1:{MEDIA_PORT[0]}/hls/refgate/index.m3u8"
-    segment_url = f"http://127.0.0.1:{MEDIA_PORT[0]}/hls/refgate/seg-1-f1-v1-a1.jpg"
+    playlist_url = f"http://127.0.0.1:{MEDIA_PORT[0]}{PLAYLIST_PATH}"
 
     # The gate itself, before any browser is involved: this is what makes the
     # rest of the test meaningful.
-    code_no_ref, _ = probe(MEDIA_PORT[0], "/hls/refgate/index.m3u8")
-    code_wrong_ref, _ = probe(MEDIA_PORT[0], "/hls/refgate/index.m3u8", referer=f"http://127.0.0.1:{MEDIA_PORT[0]}/")
-    code_ok, body = probe(MEDIA_PORT[0], "/hls/refgate/index.m3u8", referer=PAGE_ORIGIN[0])
+    code_no_ref, _ = probe(MEDIA_PORT[0], PLAYLIST_PATH)
+    code_wrong_ref, _ = probe(MEDIA_PORT[0], PLAYLIST_PATH, referer=f"http://127.0.0.1:{MEDIA_PORT[0]}/")
+    code_ok, body = probe(MEDIA_PORT[0], PLAYLIST_PATH, referer=PAGE_ORIGIN[0])
     step("fixture gate rejects a request without the player's referer", code_no_ref == 403, f"status={code_no_ref}")
     step("fixture gate rejects the media origin's own referer", code_wrong_ref == 403, f"status={code_wrong_ref}")
     step("fixture gate serves the playlist with the page referer",
@@ -288,6 +351,47 @@ async def main():
             return
         sw_ws = sw["webSocketDebuggerUrl"]
         extension_id = sw["url"].split("/")[2]
+
+        # --- Control phase: before any fixture tab or media request exists. ---
+        # The referer session rule is installed by the extension when it first
+        # sees the gated media; the bare control is only meaningful while no
+        # rule can exist yet, so assert that explicitly instead of assuming it.
+        pre_rules = await evaluate(sw_ws, "chrome.declarativeNetRequest.getSessionRules()", timeout=20)
+        step("no session rules exist before detection", pre_rules == [], json.dumps(pre_rules)[:200])
+        if pre_rules != []:
+            return
+
+        control_log_offset = len(media_log)
+        control_reject_offset = len(rejected_log)
+        control = await evaluate(sw_ws,
+            "(async () => { try { const r = await fetch(%s, {cache:'no-store'}); return String(r.status); } catch (e) { return 'ERR ' + e.message; } })()"
+            % json.dumps(playlist_url), timeout=30)
+        step("the extension's own bare request is refused by the gate", control == "403", f"status={control}")
+        # Strict server-side confirmation: exactly the playlist path, exactly a
+        # missing Referer, recorded as a 403 by the gate since the control.
+        post_control = media_log[control_log_offset:]
+        post_control_rejected = rejected_log[control_reject_offset:]
+        bare_hit = post_control == [(PLAYLIST_PATH, None)] and post_control_rejected == [(PLAYLIST_PATH, None)]
+        step("that refusal really came from the referer check",
+             bare_hit,
+             json.dumps({"media": post_control, "rejected": post_control_rejected})[:250])
+        if control != "403" or not bare_hit:
+            return
+
+        # Wait for dynamic registration before navigating the fixture: a script
+        # registered after navigation does not inject into that document.
+        registered = []
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            registered = await evaluate(sw_ws,
+                "chrome.scripting.getRegisteredContentScripts().then(r => r.map(s => s.id))", timeout=5)
+            if "media-sniper-sites" in registered:
+                break
+            await asyncio.sleep(0.25)
+        step("dynamic detector content script registered", "media-sniper-sites" in registered, str(registered))
+        if "media-sniper-sites" not in registered:
+            return
+
         open_tab(base, f"chrome-extension://{extension_id}/popup/popup.html")
         popup = await find_target(base, lambda t: "popup/popup.html" in t.get("url", ""))
         step("popup context opened", popup is not None, str((popup or {}).get("url") or ""))
@@ -300,7 +404,23 @@ async def main():
         step("fixture page opened", page is not None, str((page or {}).get("url") or ""))
         if not page:
             return
+        page_ws = page["webSocketDebuggerUrl"]
+        # The fixture video carries no src, so nothing has been requested yet.
+        step("the fixture page itself requested no media",
+             len(media_log) == control_log_offset + 1,
+             json.dumps(media_log[control_log_offset + 1:])[:200])
+
         tab_id = await evaluate(sw_ws, "chrome.tabs.query({active:true,currentWindow:true}).then(t => t[0] && t[0].id)", timeout=20)
+
+        # Exactly one explicit page-side media request, after the detector is
+        # confirmed ready. It carries the page's own referer, so the gate serves
+        # it; every later playlist/segment hit is attributed by log offset.
+        fetch_result = await evaluate(page_ws,
+            "(async () => { try { const r = await fetch(%s, {cache:'no-store'}); await r.text(); return String(r.status); } catch (e) { return 'ERR ' + e.message; } })()"
+            % json.dumps(playlist_url), timeout=30)
+        step("the single page-side detection fetch is served", fetch_result == "200", f"status={fetch_result}")
+        if fetch_result != "200":
+            return
 
         detected = []
         deadline = time.time() + 30
@@ -312,26 +432,26 @@ async def main():
                 detected = json.loads(raw) if raw else []
             except Exception:
                 detected = []
-            if any(str(item.get("url", "")).startswith(playlist_url) for item in detected):
+            if any(str(item.get("url", "")) == playlist_url for item in detected):
                 break
             await asyncio.sleep(0.5)
-        item = next((i for i in detected if str(i.get("url", "")).startswith(playlist_url)), None)
-        step("cross-origin playlist detected", item is not None,
+        item = next((i for i in detected if str(i.get("url", "")) == playlist_url), None)
+        step("cross-origin playlist detected with exact URL", item is not None,
              json.dumps(item or {}, ensure_ascii=False)[:200])
         if not item:
             return
-        step("detected item carries the frame that reported it",
-             str(item.get("pageUrl") or "").startswith(page_url), str(item.get("pageUrl")))
+        step("the detected item is classified as hls",
+             str(item.get("kind") or "") == "hls", str(item.get("kind")))
+        # Attribution is origin identity, not a string prefix: the extension
+        # reports an origin-only pageUrl, so compare scheme/host/port from
+        # urlsplit on both sides regardless of whether a path is present.
+        step("detected item is attributed to the fixture page's origin",
+             same_origin(item.get("pageUrl"), page_url) and not same_origin(item.get("pageUrl"), playlist_url),
+             str(item.get("pageUrl")))
 
-        # Control: the worker's own request, before any rule exists. This is the
-        # 403 the user saw on the live site.
-        control = await evaluate(sw_ws,
-            "(async () => { try { const r = await fetch(%s, {cache:'reload'}); return String(r.status); } catch (e) { return 'ERR ' + e.message; } })()"
-            % json.dumps(playlist_url), timeout=30)
-        step("the extension's own bare request is refused by the gate", control == "403", f"status={control}")
-        step("that refusal really came from the referer check",
-             any(path == "/hls/refgate/index.m3u8" and referer != PAGE_ORIGIN[0] for path, referer in rejected_log),
-             json.dumps(rejected_log[:3]))
+        # Exclude the page's earlier detection fetch from the save checks.
+        pre_save_log_offset = len(media_log)
+        save_reject_offset = len(rejected_log)
 
         accepted = await evaluate(popup_ws, """
           (() => new Promise(function (resolve) {
@@ -342,7 +462,7 @@ async def main():
               resolve(JSON.stringify({response: response || null, error: chrome.runtime.lastError ? chrome.runtime.lastError.message : null}));
             });
           }))()
-        """ % (json.dumps(playlist_url), tab_id, json.dumps(page_url)), timeout=60)
+        """ % (json.dumps(playlist_url), tab_id, json.dumps(item["pageUrl"])), timeout=60)
         step("hls save accepted", '"started":true' in str(accepted).replace(" ", ""), accepted)
 
         job = None
@@ -363,11 +483,14 @@ async def main():
         if not job or job.get("status") != "complete":
             return
 
-        served = {(path, referer) for path, referer in media_log if referer == PAGE_ORIGIN[0]}
+        post_save = media_log[pre_save_log_offset:]
         step("the gate served the playlist to a request carrying the page referer",
-             any(path == "/hls/refgate/index.m3u8" for path, _ in served), json.dumps(sorted(served))[:250])
+             (PLAYLIST_PATH, PAGE_ORIGIN[0]) in post_save, json.dumps(post_save))
         step("the gate served the .jpg segment to a request carrying the page referer",
-             any(path.endswith("seg-1-f1-v1-a1.jpg") for path, _ in served), json.dumps(sorted(served))[:250])
+             (SEGMENT_PATH, PAGE_ORIGIN[0]) in post_save, json.dumps(post_save))
+        step("the save produced no referer rejection",
+             len(rejected_log) == save_reject_offset,
+             json.dumps(rejected_log[save_reject_offset:])[:200])
 
         rules = await evaluate(sw_ws,
             "chrome.declarativeNetRequest.getSessionRules().then(r => JSON.stringify(r))", timeout=20)
@@ -395,8 +518,17 @@ async def main():
             with open(saved, "rb") as handle:
                 head = handle.read(16)
             size = os.path.getsize(saved)
+            with open(saved, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()[:16]
             step("saved file is a real MP4", head[4:8] == b"ftyp" and size > 50000,
-                 f"size={size} head={head!r} sha256={hashlib.sha256(open(saved,'rb').read()).hexdigest()[:16]}")
+                 f"size={size} head={head!r} sha256={digest}")
+            name = "saved MP4 carries video+audio and the segment's duration"
+            try:
+                streams, duration = ffprobe_stream_summary(ffprobe, saved)
+                step(name, streams == {"video", "audio"} and 1.5 <= duration <= 2.6,
+                     f"streams={sorted(streams)} duration={duration:.3f}s")
+            except (KeyError, ValueError, subprocess.TimeoutExpired) as exc:
+                step(name, False, str(exc))
         else:
             step("saved file exists on disk", False, str(saved))
         verdict["pass"] = all(s["ok"] for s in verdict["steps"])
