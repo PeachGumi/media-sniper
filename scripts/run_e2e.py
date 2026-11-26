@@ -27,6 +27,8 @@ import tempfile
 import time
 import urllib.request
 
+from e2e_browser import macos_keychain_args
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE_EXTENSION_ROOT = os.path.abspath(os.environ.get("MEDIA_SNIPER_EXTENSION_ROOT", REPO_ROOT))
 KEEP = "--keep" in sys.argv
@@ -278,7 +280,7 @@ def browser_run(browser, root, functional=False, fixture_root=None):
     log_path=os.path.join(profile,"browser.log"); log=open(log_path,"w",encoding="utf-8")
     env=dict(os.environ)
     bp=subprocess.Popen([
-        browser,"--headless=new",f"--remote-debugging-port={cdp_port}",f"--user-data-dir={profile}",
+        browser,"--headless=new",*macos_keychain_args(),f"--remote-debugging-port={cdp_port}",f"--user-data-dir={profile}",
         f"--disable-extensions-except={root}",f"--load-extension={root}","--enable-logging=stderr","--v=1",
         "--no-first-run","--no-default-browser-check","--disable-gpu","--autoplay-policy=no-user-gesture-required","about:blank",
     ],env=env,stdout=log,stderr=log)

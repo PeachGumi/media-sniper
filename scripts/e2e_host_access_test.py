@@ -28,6 +28,8 @@ import time
 import traceback
 import urllib.request
 
+from e2e_browser import macos_keychain_args
+
 try:
     import websockets
 except ImportError as exc:  # pragma: no cover - environment check
@@ -185,7 +187,7 @@ async def attempt_save(fixture_root, fixture_port, extra_origin, grant_and_retry
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     brave = subprocess.Popen([
-        find_browser(), "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+        find_browser(), "--headless=new", *macos_keychain_args(), f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
         f"--disable-extensions-except={harness}", f"--load-extension={harness}",
         "--no-first-run", "--no-default-browser-check", "--disable-gpu",
         "--autoplay-policy=no-user-gesture-required", "about:blank",

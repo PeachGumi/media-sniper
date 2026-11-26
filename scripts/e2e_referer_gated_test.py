@@ -45,6 +45,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from e2e_browser import macos_keychain_args
+
 try:
     import websockets
 except ImportError as exc:  # pragma: no cover - environment check
@@ -274,7 +276,7 @@ async def main():
         json.dump({"download": {"prompt_for_download": False, "default_directory": download_dir, "directory_upgrade": True}}, handle)
     log = open(os.path.join(profile, "browser.log"), "w", encoding="utf-8")
     brave = subprocess.Popen([
-        browser, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+        browser, "--headless=new", *macos_keychain_args(), f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
         f"--disable-extensions-except={harness}", f"--load-extension={harness}",
         "--no-first-run", "--no-default-browser-check", "--disable-gpu",
         "--autoplay-policy=no-user-gesture-required", "about:blank",
