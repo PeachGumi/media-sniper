@@ -96,6 +96,8 @@ def make_fixture_harness():
             try: os.remove(os.path.join(hls,name))
             except OSError: pass
 
+    media_verify = os.path.join(REPO_ROOT, "scripts", "e2e_media_verify.py")
+
     common=[
         ffmpeg,"-hide_banner","-loglevel","error","-y",
         "-f","lavfi","-i","testsrc2=size=320x180:rate=24",
@@ -175,7 +177,15 @@ def make_fixture_harness():
     shutil.copy2(os.path.join(hls,"seg0.ts"),os.path.join(hls,"slowseg0.ts"))
     with open(os.path.join(hls,"slowmanifest.m3u8"),"w",encoding="utf-8") as f:
         f.write("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nslowseg0.ts\n#EXT-X-ENDLIST\n")
-    shutil.copy2(os.path.join(hls,"audio.mp3"),os.path.join(hls,"slowaudio.aac"))
+    # Real ADTS AAC for the audio-only HLS concat path. Copying audio.mp3 here
+    # used to pass "AAC" bytes that were actually an MP3 stream, so the OPFS
+    # save test exercised a codec neither the parser nor the output claimed.
+    subprocess.run([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=1500:sample_rate=48000",
+        "-t", "2", "-c:a", "aac", "-b:a", "96k", "-f", "adts",
+        os.path.join(hls, "slowaudio.aac"),
+    ], check=True, timeout=60)
     with open(os.path.join(hls,"slowaudio.m3u8"),"w",encoding="utf-8") as f:
         f.write("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nslowaudio.aac\n#EXT-X-ENDLIST\n")
     with open(os.path.join(hls,"auth.m3u8"),"w",encoding="utf-8") as f:
@@ -228,14 +238,22 @@ def make_fixture_harness():
     plain=os.path.join(hls,"seg0.ts"); enc=os.path.join(hls,"encseg0.ts")
     if os.path.getsize(plain)<100_000 or os.path.getsize(enc)<100_000:
         raise RuntimeError("generated HLS fixture is unexpectedly small")
+    # Input quality gate: if ffmpeg/libx264 ever regress or an edit reintroduces
+    # dummy bytes, fail here instead of "passing" saves of unplayable media.
+    inputs=subprocess.run([sys.executable,media_verify,"--validate-fixtures",hls],timeout=120)
+    if inputs.returncode!=0:
+        raise RuntimeError("generated fixture inputs are not playable media")
     print("[fixture] generated valid HLS/AES media",os.path.getsize(plain),os.path.getsize(enc),flush=True)
     return dst
 
 
-def write_prefs(profile):
+def write_prefs(profile,download_dir):
     base=os.path.join(profile,"Default"); os.makedirs(base,exist_ok=True)
     p=os.path.join(base,"Preferences")
-    prefs={"download":{"prompt_for_download":False,"default_directory":os.path.expanduser("~/Downloads"),"directory_upgrade":True}}
+    # A dedicated per-run directory: the functional run used to save into the
+    # real ~/Downloads, polluting the user's files and making content checks
+    # ambiguous across runs.
+    prefs={"download":{"prompt_for_download":False,"default_directory":download_dir,"directory_upgrade":True}}
     with open(p,"w",encoding="utf-8") as f: json.dump(prefs,f)
 
 
@@ -276,7 +294,9 @@ def print_log_tail(path, limit=30000):
 def browser_run(browser, root, functional=False, fixture_root=None):
     cdp_port,fixture_port=free_port(),free_port()
     profile=tempfile.mkdtemp(prefix="ms-browser-profile-")
-    write_prefs(profile)
+    download_dir=os.path.join(profile,"e2e-downloads")
+    os.makedirs(download_dir,exist_ok=True)
+    write_prefs(profile,download_dir)
     log_path=os.path.join(profile,"browser.log"); log=open(log_path,"w",encoding="utf-8")
     env=dict(os.environ)
     bp=subprocess.Popen([
@@ -317,6 +337,18 @@ def browser_run(browser, root, functional=False, fixture_root=None):
         e={**env,"CDP_PORT":str(cdp_port),"MEDIA_SNIPER_EXTENSION_ID":ext_id,"MEDIA_SNIPER_E2E_PREGRANTED":"1"}
         general=subprocess.run([sys.executable,os.path.join(REPO_ROOT,"scripts","e2e_pregranted_test.py"),str(fixture_port)],env=e,timeout=180)
         if general.returncode!=0:
+            log.flush(); print_log_tail(log_path)
+            return False
+        # Content gate for everything the functional test just saved: download
+        # completion alone never proved the bytes are playable media. The scan
+        # runs now — before the AES/nested tests add their own artifacts — so
+        # every file in the directory belongs to the direct/HLS/OPFS trio.
+        content=subprocess.run([
+            sys.executable,os.path.join(REPO_ROOT,"scripts","e2e_media_verify.py"),
+            download_dir,"--fixture-dir",os.path.join(fixture_root,"hls"),
+        ],timeout=180)
+        # (kept as a subprocess so its pass/fail output lands in the runner log)
+        if content.returncode!=0:
             log.flush(); print_log_tail(log_path)
             return False
         libav=subprocess.run([sys.executable,os.path.join(REPO_ROOT,"scripts","verify_aes.py"),str(fixture_port)],env=e,timeout=240)

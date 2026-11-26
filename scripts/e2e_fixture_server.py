@@ -81,9 +81,17 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Content-Length", str(size))
             self.end_headers()
+            # Proportional pacing: the old fixed 512-byte chunks made the
+            # transfer time a pure function of fixture size (the 4 KB dummy
+            # took ~2.5s; a real multi-MB clip would take many minutes and the
+            # download would still be in flight at teardown). Aim for ~6s total
+            # regardless of size so live byte progress stays observable in the
+            # harness's 6-second polling window.
+            chunks = 20
+            step = max(4096, -(-size // chunks))
             with open(source, "rb") as stream:
                 while True:
-                    chunk = stream.read(512)
+                    chunk = stream.read(step)
                     if not chunk:
                         break
                     self.wfile.write(chunk)

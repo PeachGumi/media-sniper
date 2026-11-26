@@ -75,18 +75,25 @@ def main():
         # ---------- TEST 1: direct mp4 via queue ----------
         clip = DL + '/e2e clip.mp4'
         if os.path.exists(clip): os.remove(clip)
+        with urllib.request.urlopen(FIX + '/clip.mp4', timeout=5) as response:
+            expected_clip = response.read()
         q = await sw_eval(
-            "JSON.stringify((function(){var e=enqueue(normalizeItem({url:'" + FIX + "/clip.mp4',contentType:'video/mp4',size:4108,title:'e2e clip'},9001));return {id:e.id,filename:e.filename}})())")
+            "JSON.stringify((function(){var e=enqueue(normalizeItem({url:'" + FIX + "/clip.mp4',contentType:'video/mp4',size:" + str(len(expected_clip)) + ",title:'e2e clip'},9001));return {id:e.id,filename:e.filename}})())")
         print('TEST1 enqueue:', q)
         d1 = await poll_download('e2e clip')
         print('TEST1 download record:', json.dumps(d1, ensure_ascii=False) if d1 else None)
         # allow a beat for the OS to finalize the file after state=complete
         for _ in range(20):
-            if os.path.exists(clip) and os.path.getsize(clip) == 4108:
+            if os.path.exists(clip) and os.path.getsize(clip) == len(expected_clip):
                 break
             await asyncio.sleep(0.25)
-        ok1 = d1 and d1['state'] == 'complete' and os.path.exists(clip) and os.path.getsize(clip) == 4108
+        ok1 = False
+        if d1 and d1['state'] == 'complete' and os.path.exists(clip):
+            with open(clip, 'rb') as saved:
+                ok1 = saved.read() == expected_clip
         print('TEST1 direct mp4:', 'PASS' if ok1 else 'FAIL')
+        if not ok1:
+            sys.exit(1)
 
         # ---------- TEST 2: full HLS pipeline ----------
         # New architecture: HLS TS playlists go through the offscreen ffmpeg
