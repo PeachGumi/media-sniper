@@ -7,8 +7,9 @@ const { eq, ok, report } = require('./harness.js');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'referer-rules.js'), 'utf8');
 
-function load(chrome, clock = Date, hasActiveWork = () => false) {
-  const context = vm.createContext({ console, URL, Date: clock, MediaSniperLifecycle: { hasActiveWork }, Set, Map, Object, Array, String, Math, Promise, globalThis: null, module: { exports: {} }, exports: {} });
+function load(chrome, clock = Date, hasActiveWork = () => false, warnings = []) {
+  const logger = { ...console, warn: (...args) => warnings.push(args.map(String).join(' ')) };
+  const context = vm.createContext({ console: logger, URL, Date: clock, MediaSniperLifecycle: { hasActiveWork }, Set, Map, Object, Array, String, Math, Promise, globalThis: null, module: { exports: {} }, exports: {} });
   context.globalThis = context;
   if (chrome) context.chrome = chrome;
   vm.runInContext(source, context, { filename: 'referer-rules.js' });
@@ -30,7 +31,7 @@ function fakeChrome(opts) {
       async updateSessionRules(update) {
         calls.push(update);
         if (opts.rejectInitiator && (update.addRules || []).some((r) => r.condition.initiatorDomains)) {
-          throw new Error('initiatorDomains not allowed');
+          throw new Error('initiatorDomains not allowed: ' + update.addRules[0].action.requestHeaders[0].value);
         }
         const remove = new Set(update.removeRuleIds || []);
         const next = rules.filter((r) => !remove.has(r.id)).concat(update.addRules || []);
@@ -112,14 +113,19 @@ function fakeChrome(opts) {
 
   {
     const fake = fakeChrome({ rejectInitiator: true });
-    const R = load(fake.chrome);
-    const entries = R.entriesFor(['https://cdn.example/a.m3u8'], 'https://player.example/embed');
+    const warnings = [];
+    const R = load(fake.chrome, Date, undefined, warnings);
+    const entries = R.entriesFor(['https://cdn.example/a.m3u8'], null,
+      { Referer: 'https://player.example/embed?token=private-referer' });
     eq(await R.ensure(entries), [], 'scoped registration rejection fails closed');
     eq(fake.rules(), [], 'no fallback rule installed');
     eq(fake.calls.length, 1, 'only scoped registration attempted');
+    ok(/cdn\.example.*DNR update failed/i.test(warnings[0]), 'scoped update failure warns with host and reason');
+    ok(!/https?:|private-referer/i.test(warnings.join(' ')), 'scoped update warning omits sensitive error details');
     delete fake.chrome.runtime.id;
     eq(await R.ensure(entries), [], 'missing extension ID fails closed');
     eq(fake.calls.length, 1, 'missing ID does not attempt registration');
+    ok(/cdn\.example.*extension ID unavailable/i.test(warnings[1]), 'missing ID warns separately for the same host');
   }
 
   {
@@ -141,7 +147,8 @@ function fakeChrome(opts) {
     const fake = fakeChrome();
     let now = 1_000_000;
     let busy = false;
-    const boot = () => load(fake.chrome, { now: () => now }, () => busy);
+    const warnings = [];
+    const boot = () => load(fake.chrome, { now: () => now }, () => busy, warnings);
     const first = boot();
     const add = (R, host) => R.ensure({ url: 'https://' + host + '/a', pageUrl: 'https://player.example/' });
     await add(first, 'old.example');
@@ -162,8 +169,25 @@ function fakeChrome(opts) {
     eq(fake.rules().length, R.MAX_SESSION_RULES, 'cumulative cap enforced across calls');
     ok(!R.snapshot()['fresh.example'], 'least recently used rule evicted');
     busy = true;
-    eq(await add(R, 'overflow.example'), [], 'capacity rejection does not evict rules during active work');
-    eq(fake.rules().length, R.MAX_SESSION_RULES, 'active rules retained at capacity');
+    const overflow = {
+      url: 'https://overflow.example/private-media.m3u8?token=media-token',
+      headers: { Referer: 'https://player.example/embed?token=referer-token' },
+    };
+    eq(await R.ensure(overflow), [], 'capacity rejection does not evict rules during active work');
+    eq(fake.rules().length, 128, 'active rules retained at capacity');
+    ok(/overflow\.example.*rule limit reached/i.test(warnings[0]), 'capacity rejection warns with host and reason');
+    ok(!/https?:|private-media|media-token|referer-token|player\.example/i.test(warnings.join(' ')),
+      'capacity warning omits URLs, query values and the Referer');
+    await R.ensure(overflow);
+    now += 59_999;
+    await R.ensure(overflow);
+    eq(warnings.length, 1, 'repeated capacity warnings for the same host are suppressed during cooldown');
+    now++;
+    await R.ensure(overflow);
+    eq(warnings.length, 2, 'capacity warning can reappear after cooldown');
+    R.reset();
+    await R.ensure(overflow);
+    eq(warnings.length, 3, 'reset clears the warning cooldown');
   }
 
   {
@@ -179,6 +203,21 @@ function fakeChrome(opts) {
     });
     eq(await load(fake.chrome).cleanup(), 2, 'cleanup trims pre-existing surplus rules');
     eq(fake.rules().length, R.MAX_SESSION_RULES, 'remaining rules obey cumulative cap');
+  }
+
+  {
+    const fake = fakeChrome();
+    const warnings = [];
+    const R = load(fake.chrome, Date, () => true, warnings);
+    const dnr = fake.chrome.declarativeNetRequest;
+    await dnr.updateSessionRules({ addRules: Array.from({ length: 1000 }, (_, i) => ({
+      id: 2_000_000 + i, priority: 1, action: { type: 'allow' },
+      condition: { initiatorDomains: [fake.chrome.runtime.id] },
+    })) });
+    eq(await R.ensure({ url: 'https://cdn.example/a', pageUrl: 'https://player.example/' }), [],
+      'no free ID in the owned range means no registration');
+    eq(fake.calls.length, 1, 'ID exhaustion does not mutate session rules');
+    ok(/cdn\.example.*no free rule ID/i.test(warnings[0]), 'ID exhaustion warns with host and reason');
   }
 
   // --- no declarativeNetRequest API (permission missing) -------------------

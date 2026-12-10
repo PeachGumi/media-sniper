@@ -32,6 +32,8 @@ const popupSrc = fs.readFileSync(path.join(__dirname, '..', 'popup', 'popup.js')
 function flush() { return new Promise(function (r) { setImmediate(r); }); }
 
 const MASTER_URL = 'https://cdn.example.com/hls/master.m3u8';
+const rejectedThumbs = ['https://cdn.test/still.png', 'javascript:void(0)', 'data:image/svg+xml,<svg/>',
+  'http://cdn.test/still.png', 'file:///still.png', 'chrome-extension://extid/still.png', 'data:image/png,raw'];
 const MASTER_URL_B = 'https://cdn.example.com/hls/other/master.m3u8';
 function masterUrl(n) { return 'https://cdn.example.com/hls/extra' + n + '/master.m3u8'; }
 
@@ -314,6 +316,16 @@ function mediaJobs(resp) {
   const startedA = await startJob(bg, MASTER_URL, 'Feature video');
   ok(startedA && startedA.started, 'media job started');
 
+  const thumbRequest = { type: 'ms-item-thumb', itemKey: itemKeyA, url: MASTER_URL, tabId: 1 };
+  for (const rejected of rejectedThumbs) {
+    thumbAnswers[MASTER_URL] = { thumb: rejected };
+    const response = await sendToBackground(bg, thumbRequest);
+    eq(response?.thumb, undefined, 'worker rejects ' + rejected);
+    const job = mediaJobs(await sendToBackground(bg, { type: 'ms-get-jobs', renderedThumbnails: [] }))[0];
+    eq(job?.thumb, undefined, 'Jobs does not forward ' + rejected);
+  }
+  thumbAnswers[MASTER_URL] = thumbA;
+
   // ms-get-jobs without renderedThumbnails (any hidden/unknown reader) carries
   // no image bytes even when the cache is warm.
   const warm = await sendToBackground(bg, { type: 'ms-item-thumb', itemKey: itemKeyA, url: MASTER_URL, tabId: 1 });
@@ -418,6 +430,24 @@ function mediaJobs(resp) {
   ok(capProbe.every(function (job) { return job.thumb.length <= 600000; }), 'every embedded still respects the inline-image size cap');
 })().then(function () {
   return partB();
+}).then(async function () {
+  for (const thumb of rejectedThumbs.concat(['data:image/png;base64,AA==', 'blob:chrome-extension://extid/still'])) {
+    const popup = makePopup(function (msg) {
+      if (msg.type === 'ms-item-thumb') return { thumb };
+      if (msg.type === 'ms-get-jobs') return { jobs: [{ id: 'thumbnail-probe', type: 'media', thumb }] };
+    });
+    popup.elements.jobsTab.dispatch('click');
+    const img = makeElement('img');
+    img.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+    const placeholder = img.src;
+    popup.ctx.loadThumbnail({ url: MASTER_URL, tabId: 1 }, img);
+    await flush();
+    const row = popup.elements.jobsList.children[0];
+    const jobImg = row?.children.find(function (child) { return child.tagName === 'IMG'; });
+    const allowed = !rejectedThumbs.includes(thumb);
+    eq(jobImg?.src, allowed ? thumb : undefined, 'Jobs image: ' + thumb);
+    eq(img.src, allowed ? thumb : placeholder, 'Media image: ' + thumb);
+  }
 }).then(function () {
   report('jobs-thumbnail-contract');
 }).catch(function (error) {

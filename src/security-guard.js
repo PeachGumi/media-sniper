@@ -322,6 +322,18 @@ const MediaSniperSecurity = (function () {
     while (pending.size > PENDING_MAX) pending.delete(pending.keys().next().value);
   }
 
+  function wrapMainMessageListener(handler, extensionId) {
+    return function (msg, sender, sendResponse) {
+      const normalized = normalizeInboundMessage(msg, sender, extensionId);
+      if (normalized.unhandled) return false;
+      if (!normalized.ok) {
+        try { sendResponse({ error: 'rejected by security policy' }); } catch (e) { /* no receiver */ }
+        return false;
+      }
+      return handler(normalized.msg, sender, sendResponse);
+    };
+  }
+
   function prepare(chromeObj) {
     if (prepared) return;
     prepared = true;
@@ -329,7 +341,6 @@ const MediaSniperSecurity = (function () {
     originals = {
       sendHeadersAdd: c.webRequest.onSendHeaders.addListener.bind(c.webRequest.onSendHeaders),
       responseAdd: c.webRequest.onResponseStarted.addListener.bind(c.webRequest.onResponseStarted),
-      runtimeMessageAdd: c.runtime.onMessage.addListener.bind(c.runtime.onMessage),
       runtimeSendMessage: c.runtime.sendMessage.bind(c.runtime),
       fetch: globalThis.fetch ? globalThis.fetch.bind(globalThis) : null,
     };
@@ -349,22 +360,6 @@ const MediaSniperSecurity = (function () {
         return;
       }
       return originals.responseAdd(fn, filter, extraInfoSpec);
-    };
-
-    // Only background.js's main listener uses this policy. Later listeners
-    // (e.g. navigation-refresh) own their types and sender checks.
-    c.runtime.onMessage.addListener = function (fn) {
-      c.runtime.onMessage.addListener = originals.runtimeMessageAdd;
-      const guarded = function (msg, sender, sendResponse) {
-        const normalized = normalizeInboundMessage(msg, sender, c.runtime.id);
-        if (normalized.unhandled) return false;
-        if (!normalized.ok) {
-          try { sendResponse({ error: 'rejected by security policy' }); } catch (e) { /* no receiver */ }
-          return false;
-        }
-        return fn(normalized.msg, sender, sendResponse);
-      };
-      return originals.runtimeMessageAdd(guarded);
     };
 
     // Ensure internal origin metadata never leaves the service worker and bind
@@ -413,7 +408,6 @@ const MediaSniperSecurity = (function () {
     // background listeners remain wrapped.
     c.webRequest.onSendHeaders.addListener = originals.sendHeadersAdd;
     c.webRequest.onResponseStarted.addListener = originals.responseAdd;
-    c.runtime.onMessage.addListener = originals.runtimeMessageAdd;
 
     if (capturedHeaderRegistration && capturedResponseRegistration) {
       const filter = capturedHeaderRegistration.filter;
@@ -479,6 +473,7 @@ const MediaSniperSecurity = (function () {
     sanitizeReportedItem: sanitizeReportedItem,
     normalizeInboundMessage: normalizeInboundMessage,
     collectTargets: collectTargets,
+    wrapMainMessageListener: wrapMainMessageListener,
     prepare: prepare,
     activate: activate,
   };

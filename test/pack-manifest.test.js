@@ -33,6 +33,10 @@ function resolveFrom(file, target) {
 
 // ---- manifest ------------------------------------------------------------
 const manifest = JSON.parse(read('manifest.json'));
+const extensionCsp = manifest.content_security_policy.extension_pages.split(';').map(function (directive) { return directive.trim(); });
+ok(extensionCsp.includes("script-src 'self' 'wasm-unsafe-eval'"), 'extension script policy is preserved');
+ok(extensionCsp.includes("object-src 'self'"), 'extension object policy is preserved');
+ok(extensionCsp.includes("img-src 'self' data: blob:"), 'extension images cannot load from remote origins');
 add(manifest.background && manifest.background.service_worker);
 for (const entry of manifest.content_scripts || []) for (const f of entry.js || []) add(f);
 for (const res of manifest.web_accessible_resources || []) {

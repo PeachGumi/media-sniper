@@ -1,6 +1,7 @@
 'use strict';
 const { eq, ok, report } = require('./harness.js');
 const S = require('../src/security-guard.js');
+const B = require('../src/security-bootstrap.js');
 
 // Header capture is deliberately narrow. Arbitrary X-* headers often contain
 // API/CSRF/session tokens unrelated to media and must not enter the media cache.
@@ -176,7 +177,10 @@ eq(S.sanitizeReportedItem({ url: 'https://cdn.test/clip', kind: 'video', ext: '3
     return fakeFetch();
   };
 
+  B.install(fakeChrome);
+  const rawAddListener = runtimeEvent.addListener;
   S.prepare(fakeChrome);
+  eq(runtimeEvent.addListener, rawAddListener, 'prepare leaves runtime listener registration alone');
 
   let promoted = null;
   let backgroundSawPromotion = false;
@@ -190,10 +194,18 @@ eq(S.sanitizeReportedItem({ url: 'https://cdn.test/clip', kind: 'video', ext: '3
   }, { urls: ['<all_urls>'] }, ['requestHeaders']);
 
   let handledMessage = null;
-  fakeChrome.runtime.onMessage.addListener(function (msg) {
-    handledMessage = msg;
+  // Intentionally register a separately validated listener before the main one.
+  fakeChrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+    if (msg?.type !== 'ms-navigation') return false;
+    sendResponse({ navigation: sender.id === fakeChrome.runtime.id && !!sender.tab && sender.frameId === 0 });
     return false;
   });
+  const mainListener = S.wrapMainMessageListener(function (msg, _sender, sendResponse) {
+    handledMessage = msg;
+    sendResponse({ main: true });
+    return true;
+  }, fakeChrome.runtime.id);
+  fakeChrome.runtime.onMessage.addListener(mainListener);
 
   S.activate(fakeChrome);
   eq(sendHeadersEvent.listeners.length, 1, 'one real request-header buffer listener installed');
@@ -239,19 +251,31 @@ eq(S.sanitizeReportedItem({ url: 'https://cdn.test/clip', kind: 'video', ext: '3
   eq(promoted, null, 'non-media Authorization never promoted');
 
   const contentSender = { id: 'extid', url: 'https://site.example/', tab: { id: 1, url: 'https://site.example/' } };
-  let rejection = null;
-  runtimeEvent.listeners[0]({ type: 'ms-download', item: {} }, contentSender, function (r) { rejection = r; });
+  function dispatch(msg, sender) {
+    const replies = [];
+    const returns = runtimeEvent.listeners.map(function (listener) {
+      return listener(msg, sender, function (response) { replies.push(response); });
+    });
+    return { replies, returns };
+  }
+  const rejection = dispatch({ type: 'ms-download', item: {} }, contentSender);
   eq(handledMessage, null, 'rejected privileged content message never reaches background');
-  ok(rejection && /rejected/.test(rejection.error), 'rejected sender receives explicit error');
+  eq(rejection.replies, [{ error: 'rejected by security policy' }], 'only the main guard replies to a rejected privileged message');
 
-  const popupSender = { id: 'extid', url: 'chrome-extension://extid/popup/popup.html' };
-  runtimeEvent.listeners[0]({ type: 'ms-queue-status' }, popupSender, function () {});
+  const navigation = { type: 'ms-navigation', url: 'https://site.example/next' };
+  eq(dispatch(navigation, { ...contentSender, frameId: 0 }).replies, [{ navigation: true }], 'only navigation replies to a valid navigation message');
+  eq(dispatch(navigation, { ...contentSender, frameId: 1 }).replies, [{ navigation: false }], 'navigation retains its own sender rejection');
+  eq(handledMessage, null, 'navigation never reaches the main handler');
+
+  const popupSender = { id: 'extid', url: 'chrome-extension://extid/popup/popup.html', tab: { id: 2 } };
+  eq(dispatch({ type: 'ms-queue-status' }, popupSender), { replies: [{ main: true }], returns: [false, true] },
+    'only the main listener responds to the normalized extension tab sender and its return value is preserved');
   eq(handledMessage.type, 'ms-queue-status', 'trusted extension UI message reaches background');
 
   for (const type of ['ms-unknown', 'ms-navigation', 'ms-offscreen-fetch-blob']) {
     eq(S.normalizeInboundMessage({ type }, popupSender, 'extid').ok, false, type + ' is not handled by the main listener');
     let replied = false;
-    eq(runtimeEvent.listeners[0]({ type }, popupSender, function () { replied = true; }), false, type + ' is ignored');
+    eq(runtimeEvent.listeners[1]({ type }, popupSender, function () { replied = true; }), false, type + ' is ignored');
     eq(replied, false, type + ' does not get a competing reply');
     eq(handledMessage.type, 'ms-queue-status', type + ' never reaches the main handler');
   }

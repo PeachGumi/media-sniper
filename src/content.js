@@ -68,8 +68,7 @@
   const THUMB_W = 160;
   const THUMB_H = 90;
   // The worker accepts a data URL up to 600k characters (base64 inflates by
-  // ~4/3), so anything inlined here must stay below ~430 KiB. A larger still is
-  // handed over as a URL instead of being fetched, converted and then dropped.
+  // ~4/3), so oversized stills are dropped instead of inlined.
   const MAX_IMAGE_BYTES = 384 * 1024;
 
   function mediaElements() {
@@ -168,7 +167,7 @@
   function toDataUrl(url) {
     // Read the bytes through the page session (cookies included) and inline
     // them, so the popup is not blocked by hotlink protection or a Referer
-    // policy. Oversized images stay as absolute URLs.
+    // policy.
     return fetch(url, { credentials: 'include' }).then(function (res) {
       if (!res.ok) return null;
       const declared = Number(res.headers && res.headers.get ? res.headers.get('content-length') : NaN);
@@ -195,9 +194,7 @@
     if (!candidate) return Promise.resolve(null);
     const source = poster ? 'poster' : 'page';
     return toDataUrl(candidate).then(function (data) {
-      if (data) return { thumb: data, source: source };
-      // Still useful: the popup can load the URL itself.
-      return { thumb: candidate, source: source + '-url' };
+      return data ? { thumb: data, source: source } : null;
     });
   }
 

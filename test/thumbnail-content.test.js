@@ -139,15 +139,14 @@ function ask(listener, url) {
     eq(env.fetchCalls[0].init.credentials, 'include', 'the poster read carries cookies');
   }
 
-  // ---- poster too large for an inline copy: keep the URL ------------------
+  // ---- poster too large for an inline copy: omit it ------------------
   {
     const env = makeCtx({
       media: [{ currentSrc: 'https://site.test/clip.mp4', videoWidth: 640, videoHeight: 360, poster: 'https://cdn.test/huge.jpg' }],
       tainted: true, fetchAnswer: { contentLength: 8 * 1024 * 1024 },
     });
     const result = await ask(env.listener, 'https://site.test/clip.mp4');
-    eq(result && result.thumb, 'https://cdn.test/huge.jpg', 'an oversized still stays a URL');
-    eq(result && result.source, 'poster-url', 'the URL form is reported');
+    eq(result && result.thumb, undefined, 'an oversized still yields no external URL');
   }
 
   // ---- no element at all: the page's social image -------------------------
@@ -171,8 +170,7 @@ function ask(listener, url) {
   {
     const env = makeCtx({ meta: { 'meta[property="og:image"]': { content: 'https://cdn.test/x.png' } }, fetchAnswer: { ok: false } });
     const result = await ask(env.listener, 'https://site.test/stream/master.m3u8');
-    eq(result && result.thumb, 'https://cdn.test/x.png', 'a blocked inline read still leaves a usable URL');
-    eq(result && result.source, 'page-url', 'the URL form is reported for the page image');
+    eq(result && result.thumb, undefined, 'a failed inline read yields no external URL');
   }
 
   // ---- the element for a manifest item is the page's main player ----------

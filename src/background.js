@@ -551,6 +551,13 @@ async function hostAccessGate(urls, job, pageUrl) {
 // base64 of the content script's largest inline image (384 KiB) is ~524k chars;
 // the extra headroom keeps a valid still from being dropped after it was built.
 const MAX_THUMB_CHARS = 600000;
+function isAllowedThumbnailUrl(url) {
+  return typeof url === 'string' && /^(?:data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/]+={0,2}|blob:[^\s]+)$/i.test(url);
+}
+
+function isCacheableThumbnail(url) {
+  return typeof url === 'string' && url.length <= MAX_THUMB_CHARS && isAllowedThumbnailUrl(url);
+}
 const thumbCache = new Map(); // 'tabId:itemKey' -> { thumb, source }
 
 function thumbCacheKey(tabId, item) {
@@ -564,7 +571,7 @@ async function askFrameForThumbnail(tabId, url) {
   const message = { type: 'ms-thumbnail', url: url };
   try {
     const answer = await chrome.tabs.sendMessage(tabId, message);
-    if (answer && answer.thumb) return answer;
+    if (isCacheableThumbnail(answer?.thumb)) return answer;
   } catch (_) { /* no content script in the top frame */ }
   let frames = [];
   try {
@@ -578,7 +585,7 @@ async function askFrameForThumbnail(tabId, url) {
   for (const frameId of frames) {
     try {
       const answer = await chrome.tabs.sendMessage(tabId, message, { frameId: frameId });
-      if (answer && answer.thumb) return answer;
+      if (isCacheableThumbnail(answer?.thumb)) return answer;
     } catch (_) { /* frame gone */ }
   }
   return null;
@@ -603,12 +610,10 @@ async function itemThumbnail(tabId, itemKey, url) {
   if (!item || !tabId) return {};
   const cacheKey = thumbCacheKey(tabId, item);
   const cached = thumbCache.get(cacheKey);
-  if (cached) return { thumb: cached.thumb, thumbSource: cached.source || null, cached: true };
+  if (isCacheableThumbnail(cached?.thumb)) return { thumb: cached.thumb, thumbSource: cached.source || null, cached: true };
   const resp = await askFrameForThumbnail(tabId, item.url);
-  const thumb = resp && typeof resp.thumb === 'string' && resp.thumb && resp.thumb.length <= MAX_THUMB_CHARS
-    ? resp.thumb
-    : null;
-  if (!thumb) return {};
+  if (!resp) return {};
+  const thumb = resp.thumb;
   const source = resp.source || null;
   thumbCache.set(cacheKey, { thumb: thumb, source: source });
   while (thumbCache.size > 40) {
@@ -650,7 +655,7 @@ function publicJobs(renderedThumbnails) {
     if (rendered && jobs.length < MAX_ITEMS_PER_TAB && !rendered.has(entry.id)
         && job.itemKey && job.tabId != null) {
       const cached = thumbCache.get(thumbCacheKey(job.tabId, { key: job.itemKey }));
-      if (cached?.thumb && cached.thumb.length <= thumbnailBudget) {
+      if (isCacheableThumbnail(cached?.thumb) && cached.thumb.length <= thumbnailBudget) {
         entry.thumb = cached.thumb;
         entry.thumbSource = cached.source;
         thumbnailBudget -= cached.thumb.length;
@@ -2097,7 +2102,7 @@ try {
   });
 } catch (_) { /* tabs API unavailable in this context */ }
 
-chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+function mainMessageListener(msg, sender, sendResponse) {
   if (!msg || typeof msg.type !== 'string') return false;
   const tabId = msg.tabId != null ? msg.tabId : (sender.tab && sender.tab.id);
 
@@ -2364,7 +2369,12 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     default:
       return false;
   }
-});
+}
+
+// The worker entrypoint always loads the guard; standalone VM tests load this file directly.
+chrome.runtime.onMessage.addListener(globalThis.MediaSniperSecurity
+  ? MediaSniperSecurity.wrapMainMessageListener(mainMessageListener, chrome.runtime.id)
+  : mainMessageListener);
 
 // ---------------------------------------------------------------------------
 // tab lifecycle

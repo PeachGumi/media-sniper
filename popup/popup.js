@@ -3,6 +3,10 @@
 const $ = (s) => document.querySelector(s);
 const t = (key, subs) => MediaSniperI18n.t(key, subs);
 
+function isAllowedThumbnailUrl(url) {
+  return typeof url === 'string' && /^(?:data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/]+={0,2}|blob:[^\s]+)$/i.test(url);
+}
+
 let tabId = null;
 let pageUrl = null;
 let items = [];
@@ -222,7 +226,7 @@ function renderJobs() {
     }
 
     // A still can arrive on a later poll without rebuilding the row or reloading it.
-    if (job.thumb && !entry.thumb) {
+    if (!entry.thumb && isAllowedThumbnailUrl(job.thumb)) {
       const thumb = document.createElement('img');
       thumb.className = 'thumb';
       thumb.alt = '';
@@ -606,7 +610,7 @@ function loadThumbnail(item, img, attempt) {
   if (!item || !img) return;
   const tries = attempt || 0;
   chrome.runtime.sendMessage({ type: 'ms-item-thumb', itemKey: item.key || null, url: item.url, tabId: item.tabId }, function (resp) {
-    if (chrome.runtime.lastError || !resp || !resp.thumb) {
+    if (chrome.runtime.lastError || !isAllowedThumbnailUrl(resp?.thumb)) {
       if (tries < THUMB_RETRY_DELAYS.length) {
         setTimeout(function () { loadThumbnail(item, img, tries + 1); }, THUMB_RETRY_DELAYS[tries]);
         return;

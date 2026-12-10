@@ -25,13 +25,26 @@ const MediaSniperRefererRules = (function () {
   const MAX_SESSION_RULES = 128;
   const RULE_TTL_MS = 30 * 60 * 1000;
   const TIMES_KEY = 'msRefererRuleTimes';
+  const WARN_COOLDOWN_MS = 60_000;
 
+  const warnedUntil = new Map();
   const installed = new Map(); // host -> {referer, origin, id, at}
   let pending = Promise.resolve();
   let timesLoaded = false;
   // host -> captured player headers ([{name, value}]), filled by background.js
   // for every request the player itself made.
   const hostHeaders = new Map();
+
+  function warnSkipped(host, reason) {
+    const key = host + ' ' + reason;
+    const now = Date.now();
+    if (now < warnedUntil.get(key)) return;
+    for (const [expiredKey, until] of warnedUntil) {
+      if (now >= until) warnedUntil.delete(expiredKey);
+    }
+    warnedUntil.set(key, now + WARN_COOLDOWN_MS);
+    console.warn(`[Media Sniper] Referer rule skipped for ${host}: ${reason}`);
+  }
 
   function dnrApi() {
     try {
@@ -269,11 +282,20 @@ const MediaSniperRefererRules = (function () {
       }
       const atCapacity = !current && installed.size >= MAX_SESSION_RULES;
       const victim = atCapacity && !hasActiveWork() ? oldestRules(installed, wanted)[0] : null;
-      if (atCapacity && !victim) continue;
+      if (atCapacity && !victim) {
+        warnSkipped(host, 'session rule limit reached; no rule can be evicted');
+        continue;
+      }
       const id = (current && ownedId(current.id) ? current.id : availableId(occupied)) ?? victim?.[1].id;
-      if (id == null || !ownedId(id)) continue;
+      if (id == null || !ownedId(id)) {
+        warnSkipped(host, 'no free rule ID in the owned range');
+        continue;
+      }
       const removedId = current?.id ?? victim?.[1].id;
-      if (!await addRule(api, ruleFor(id, host, values, ownId), removedId == null ? [] : [removedId])) continue;
+      if (!await addRule(api, ruleFor(id, host, values, ownId), removedId == null ? [] : [removedId])) {
+        warnSkipped(host, 'scoped DNR update failed');
+        continue;
+      }
       if (victim) installed.delete(victim[0]);
       occupied.delete(removedId);
       occupied.add(id);
@@ -312,6 +334,9 @@ const MediaSniperRefererRules = (function () {
       const api = dnrApi();
       if (!api || !wanted.size) return [];
       const ownId = extensionId();
+      if (!ownId) {
+        for (const host of wanted.keys()) warnSkipped(host, 'extension ID unavailable');
+      }
       const result = await reconcile(api, ownId, wanted);
       const applied = ownId ? await applyWanted(api, ownId, wanted, result.occupied) : [];
       await saveTimes();
@@ -339,6 +364,7 @@ const MediaSniperRefererRules = (function () {
     installed.clear();
     timesLoaded = false;
     hostHeaders.clear();
+    warnedUntil.clear();
   }
 
   const api = {
