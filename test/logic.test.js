@@ -17,6 +17,11 @@ eq(L.classifyUrl('https://site.com/page.html').kind, null, 'html not media');
 eq(L.classifyUrl('https://site.com/api/feed').kind, null, 'no ext -> null');
 eq(L.classifyUrl('blob:https://site.com/abc-123').kind, null, 'blob url not classifiable by ext');
 
+eq(L.filenameForItem({ url: 'https://cdn.test/clip.exe', ext: 'exe', contentType: 'video/webm' }),
+  'clip.webm', 'unapproved extension falls back to media MIME');
+eq(L.filenameForItem({ url: 'https://cdn.test/live.m3u8', ext: 'm3u8', kind: 'hls' }),
+  'live.ts', 'playlist extension is input only');
+
 // --- kindFromContentType ---------------------------------------------------
 eq(L.kindFromContentType('video/mp4', 'https://a/b'), 'video', 'ct video/mp4');
 eq(L.kindFromContentType('application/vnd.apple.mpegurl', 'https://a/b'), 'hls', 'ct apple mpegurl');

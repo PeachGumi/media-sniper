@@ -3,6 +3,13 @@ const fs = require('fs');
 const vm = require('vm');
 const { eq, ok, report } = require('./harness.js');
 
+const html = fs.readFileSync(require.resolve('../src/offscreen.html'), 'utf8');
+const scripts = Array.from(html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g), (m) => m[1]);
+for (const script of ['offscreen.js', 'offscreen-streaming.js']) {
+  const policyIndex = scripts.indexOf('offscreen-policy.js');
+  ok(policyIndex >= 0 && scripts.indexOf(script) > policyIndex, 'offscreen policy loads before ' + script);
+}
+
 class FakeBlob {
   constructor(parts) {
     let total = 0;
@@ -171,6 +178,15 @@ eq(runtimeListeners.length, 1, 'policy installs explicit revoke listener');
     function () {}
   );
   eq(handled, 1, 'trusted worker command reaches offscreen handler');
+
+  let statusDenied = null;
+  guardedListener(
+    { type: 'ms-offscreen-ffmpeg-status' },
+    { id: 'extid', tab: { id: 9 } },
+    function (r) { statusDenied = r; }
+  );
+  ok(statusDenied && /rejected/.test(statusDenied.error), 'content script cannot read offscreen job status');
+  eq(handled, 1, 'status request from a tab does not reach the handler');
 
   const owned = context.URL.createObjectURL(new context.Blob([new Uint8Array(4)]));
   let denied = null;

@@ -21,10 +21,10 @@
 ### Fixed
 
 - Downloads from a CDN that **checks the Referer** ended as `http 403`. That is
-  the normal shape on streaming hosts: hianime's `fetch.nexabloom.top` serves a
-  playlist only to a request carrying exactly `Referer: https://megaplay.buzz/`
-  (the embed player's own origin) and answers 403 to no referer, to the top
-  page's origin and to any other host. Neither `fetch()` nor
+  the normal shape on referer-gated streaming CDNs: the media host serves a
+  playlist only to a request carrying exactly the embedding player's own origin
+  as `Referer`, and answers 403 to no referer, to the top page's origin and to
+  any other host. Neither `fetch()` nor
   `chrome.downloads` can send that header - `Referer` and `Origin` are on the
   fetch forbidden list, so the request left with an empty `Referer`. The worker
   now replays the player's own referer through a **`declarativeNetRequest`
@@ -137,7 +137,7 @@
 - Media is now detected from the page's own resource timing, which is what
   replaces a per-site adapter. The reference implementation ships a content
   script per site (facebook, instagram, vk, ok.ru, bilibili, iq, canva,
-  chaturbate, twitcasting, vimeo, kick) whose job is to learn the URL a player
+  twitcasting, vimeo, kick, and several others) whose job is to learn the URL a player
   keeps out of the DOM. Two cases made that necessary here: a player feeding a
   MediaSource never puts its manifest anywhere the DOM scan can see, and a
   request to a host the user has not granted is invisible to `webRequest` — the
@@ -170,19 +170,20 @@
 - HLS downloads whose playlist uses **root-relative segment URIs** no longer fail
   as `ffmpeg job failed: ffmpeg failed (rc=-1)`. Reported with a real X post,
   which is exactly this shape: `ffmpeg` resolves a playlist's URIs against its
-  input URL, and with a `jsfetch:https://host/...` input a root-relative
-  URI is rebuilt as `jsfetch:/media/seg1.ts` — the host is gone, so every nested
+  input URL, and with a custom-protocol input (`<scheme>://host/...`) a root-relative
+  URI is rebuilt as `<scheme>:/media/seg1.ts` — the host is gone, so every nested
   fetch fails, the demuxer finds no streams and the job dies with an rc and no
   reason. The worker now resolves every URI itself (segments, `EXT-X-MAP`,
-  AES-128 `EXT-X-KEY`) to an absolute `jsfetch:` URL and hands ffmpeg a local
+  AES-128 `EXT-X-KEY`) to an absolute custom-protocol URL and hands ffmpeg a local
   playlist, so nothing is left for it to resolve. Relative URIs happened to
   survive, which is why this stayed hidden.
 - A master with a **separate audio rendition** (the shape X and many CDNs use:
   video-only variants plus `EXT-X-MEDIA TYPE=AUDIO`) no longer produces a
   silent or empty result. This libav build cannot open two network inputs at
-  once — with `-i jsfetch:<video> -i jsfetch:<audio>` the second input's very
-  first segment never opens — so the audio track is now assembled locally by our
-  own fetcher and muxed as a file. Verified against a real X post: video
+  once — with a video input and an audio input both backed by the custom
+  protocol, the second input's very first segment never opens — so the audio
+  track is now assembled locally by our own fetcher and muxed as a file.
+  Verified against a real X post: video
   1080x1920 h264 plus AAC stereo, 8.04 s, in one MP4.
 - A failed conversion now says why. ffmpeg's own diagnostics were discarded, so
   every failure read `ffmpeg failed (rc=-1)`; the tail is kept, URLs are stripped
@@ -274,9 +275,9 @@ named at runtime too" claim was not implemented.
   pass `-bsf:a aac_adtstoasc`, and a recording that ends on its own with a
   trivially small artifact is reported as failed instead of saved.
 - Stop now actually interrupts the running converter. The bundled libav build
-  exposes neither `ffmpeg_interrupt` nor a module-level `abortController`, and
-  its jsfetch protocol calls the global `fetch` (not the configured retry
-  helper), so the interrupt cancels the open jsfetch responses *and* refuses
+  exposes neither a dedicated interrupt API nor a module-level `abortController`, and
+  its internal fetch protocol calls the global `fetch` (not the configured retry
+  helper), so the interrupt cancels the open internal-fetch responses *and* refuses
   further reads until the job ends. A stopped recording finishes immediately and
   keeps its partial file (verified: stop acknowledged and Downloads complete in
   the same second).

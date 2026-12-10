@@ -153,9 +153,10 @@ function normalizeItem(raw, tabId) {
   if (raw.contentType && /mp2t/i.test(String(raw.contentType))) return null;
   // dedicated-site items only pass through from their own adapter
   if (raw.via !== 'youtube' && (L.isDedicatedSite(url) || L.isDedicatedSite(raw.pageUrl || ''))) return null;
-  const c = L.classifyUrl(url);
-  let ext = c.ext || raw.ext || L.extFromContentType(raw.contentType, url);
-  if (ext === 'm3u8' || ext === 'mpd') ext = null; // combined output, not playlist text
+  const ext = L.saveExtensionForItem({
+    url: url, ext: L.allowedSaveExtension(L.classifyUrl(url).ext) || raw.ext,
+    contentType: raw.contentType, kind: kind,
+  });
   const variants = L.normalizeHlsVariants(raw.variants || []);
   const requestedVariant = L.selectHlsVariant({ variants: variants }, raw.selectedVariantKey);
   const defaultVariant = requestedVariant || L.pickBestVariant(variants);
@@ -358,6 +359,9 @@ function failDownloadEntry(entry, error) {
   }
   pump();
   persistActiveJobs();
+  // Terminal transition (see the onChanged completion branch): release stale
+  // DNR referer rules promptly; cleanup() itself skips while work is active.
+  void globalThis.MediaSniperRefererRules?.cleanup?.();
 }
 
 // A bare chrome.downloads request can be refused by a hotlink-protecting CDN
@@ -395,6 +399,12 @@ function acceptDownloadId(entry, downloadId) {
 }
 
 function requestChromeDownload(entry, opts) {
+  // Restored/forced filenames bypass item naming; check the last suffix here too.
+  const suffix = /\.([^./\\]*)$/.exec(opts.filename);
+  if (!suffix || (!L.allowedSaveExtension(suffix[1]) && suffix[1] !== 'bin')) {
+    const base = suffix ? opts.filename.slice(0, suffix.index) : opts.filename;
+    opts.filename = entry.filename = base + '.' + L.saveExtensionForItem(entry.item);
+  }
   let settled = false;
   const done = function (downloadId) {
     if (settled) return;
@@ -694,6 +704,9 @@ chrome.downloads.onChanged.addListener(function (delta) {
     }
     pump();
     persistActiveJobs();
+    // Terminal transition: expire this host's DNR referer rules now instead of
+    // waiting for the periodic sweep (no-op while other work is active).
+    void globalThis.MediaSniperRefererRules?.cleanup?.();
   } else if (s === 'interrupted') {
     // keep the queue slot; the fallback retry re-registers or frees it
     retryOrFailInterruptedDownload(entry, (delta.error && delta.error.current) || 'interrupted');
@@ -984,9 +997,8 @@ async function runHlsJob(jobKey, playlistUrl) {
     // Two candidate URLs per rendition: the variant URI exactly as the master
     // wrote it, and the same URI with the master's own query carried over.
     // Which one a CDN accepts is site-specific - a token signed for the
-    // master's path is refused on the variant (hianime's variant answered 403
-    // for the carried token while the page's own player requests the variant
-    // with no query at all), and other hosts need the carried query. So the
+    // master's path can cause a 403 on CDNs whose players request variants
+    // without a query, while other CDNs need the carried token. So the
     // plain URI is tried first and the carried one is the retry, which cannot
     // lose a download either way.
     const entries = masterParsed.variants.map(function (raw) {
@@ -1702,18 +1714,15 @@ const WATCH_TYPES = ['xmlhttprequest', 'media', 'main_frame', 'other'];
 const CAPTURED_HEADERS_MAX = 1000;
 const capturedReqHeaders = new Map(); // itemKey(url) -> [{name, value}]
 
-function keepableHeader(name) {
-  const n = String(name || '').toLowerCase();
-  return n === 'referer' || n === 'origin' || n === 'authorization' || n.indexOf('x-') === 0;
-}
-
 function onSendHeaders(details) {
   try {
     if (!details.requestHeaders || !details.requestHeaders.length) return;
     const url = details.url;
     if (!url || url.indexOf('http') !== 0) return;
     if (details.initiator && details.initiator.indexOf('chrome-extension:') === 0) return;
-    const keep = details.requestHeaders.filter(function (h) { return keepableHeader(h.name); });
+    const keep = details.requestHeaders.filter(function (h) {
+      return L.captureAllowedName(h.name) || String(h.name).toLowerCase() === L.SOURCE_ORIGIN_HEADER;
+    });
     if (!keep.length) return;
     const key = L.itemKey(url);
     if (!key) return;
@@ -1744,7 +1753,7 @@ function capturedSourceOrigin(src) {
     ? src.map(function (h) { return [h.name, h.value]; })
     : Object.keys(src || {}).map(function (k) { return [k, src[k]]; });
   for (const [name, value] of entries) {
-    if (String(name).toLowerCase() === 'x-media-sniper-source-origin') {
+    if (String(name).toLowerCase() === L.SOURCE_ORIGIN_HEADER) {
       const origin = originOfUrl(value);
       if (origin) return origin;
     }
@@ -1770,18 +1779,18 @@ function headersFor(url, fallback, fallbackUrl) {
   const src = (cap && cap.length) ? cap : fallback;
   if (!src) return {};
   const targetOrigin = originOfUrl(url);
-  const sourceOrigin = (cap && capturedSourceOrigin(cap)) || originOfUrl(fallbackUrl);
+  const marker = Array.isArray(src) ? null : originOfUrl(src[L.SOURCE_ORIGIN_HEADER]);
+  const sourceOrigin = cap ? (capturedSourceOrigin(cap) || targetOrigin) : (marker || originOfUrl(fallbackUrl));
   const crossOrigin = !targetOrigin || !sourceOrigin || targetOrigin !== sourceOrigin;
   const out = {};
   const entries = Array.isArray(src)
     ? src.map(function (h) { return [h.name, h.value]; })
     : Object.keys(src).map(function (k) { return [k, src[k]]; });
   for (const [name, value] of entries) {
-    if (!keepableHeader(name)) continue;
-    const lower = String(name).toLowerCase();
-    if (crossOrigin && (lower === 'referer' || lower === 'origin')) continue;
-    out[name] = value;
+    if (L.captureAllowedName(name) && !crossOrigin) out[name] = value;
   }
+  // Retain the binding until the fetch/offscreen boundary strips the marker.
+  if (!crossOrigin && globalThis.MediaSniperSecurity) out[L.SOURCE_ORIGIN_HEADER] = sourceOrigin;
   return out;
 }
 

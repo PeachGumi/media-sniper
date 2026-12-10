@@ -76,6 +76,16 @@
 
     const capturedTimes = new Map();
     const revokedUrls = new Map();
+    let restoring = typeof restorePromise !== 'undefined';
+
+    function hasActiveWork() {
+      return restoring || state.queue.some((entry) => entry && !isTerminalStatus(entry.status)) ||
+        Array.from(state.hlsJobs.values()).some((job) => job && !isTerminalStatus(job.status));
+    }
+
+    function cleanupRefererRules() {
+      return globalThis.MediaSniperRefererRules?.cleanup?.();
+    }
 
     function rememberRevoked(url) {
       revokedUrls.delete(url);
@@ -252,13 +262,13 @@
     }
 
     // Best-effort periodic cleanup while the MV3 worker is alive. A worker
-    // restart drops all of these in-memory structures entirely, which is also
-    // a valid cleanup boundary.
+    // restart drops the in-memory caches, but the DNR session rules need reconciliation.
     if (typeof setInterval === 'function') {
       setInterval(function () {
         pruneQueue(state.queue);
         pruneJobs(state.hlsJobs);
         pruneCapturedHeaders(capturedReqHeaders, capturedTimes);
+        cleanupRefererRules();
       }, 60 * 1000);
     }
 
@@ -267,9 +277,20 @@
         pruneQueue(state.queue);
         pruneJobs(state.hlsJobs);
         pruneCapturedHeaders(capturedReqHeaders, capturedTimes);
+        return cleanupRefererRules();
       },
+      hasActiveWork: hasActiveWork,
       capturedTimes: capturedTimes,
     };
+
+    cleanupRefererRules();
+    if (restoring) {
+      function afterRestore() {
+        restoring = false;
+        return cleanupRefererRules();
+      }
+      restorePromise.then(afterRestore, afterRestore);
+    }
   }
 
   const api = {

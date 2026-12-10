@@ -1,25 +1,8 @@
 /* Media Sniper: give our own media requests the player's Referer.
  *
- * WHY this exists at all: a hotlink-protected CDN decides by Referer. hianime's
- * stream host (fetch.nexabloom.top) serves a playlist only to a request that
- * carries exactly `Referer: https://megaplay.buzz/` - the embed player's own
- * origin - and answers 403 to everything else (verified with curl: the correct
- * referer is 200, the page's own origin, a wrong host and no referer are all
- * 403). The page's player passes because its request is made *from* that
- * origin.
- *
- * Our request is not: the worker/offscreen fetch has no referrer, and both
- * revisions of the "replay the captured headers" idea that libav/offscreen
- * carry cannot work for this header - `Referer` and `Origin` are forbidden
- * fetch() header names, so a value put in `headers` is dropped by Chrome, which
- * then sends an empty `Referer` and the CDN answers 403 (measured: the SW's own
- * request goes out as `Referer: ""`).
- *
- * declarativeNetRequest runs *after* fetch has built the request, so a session
- * rule is the one mechanism that can put the value on the wire. Measured on the
- * live site: plain fetch 403 -> same fetch with a session rule installed 200 ->
- * rule removed 403 again (cache forced with `cache: 'reload'` so nothing came
- * from the HTTP cache).
+ * Some streaming CDNs validate the Referer sent by the embedded player.
+ * Fetch cannot set this header directly, but declarativeNetRequest can apply
+ * the captured value to extension-initiated media requests.
  *
  * The rule is scoped three ways so it cannot touch the page's own traffic:
  *   - one host (the media host),
@@ -37,9 +20,15 @@ const MediaSniperRefererRules = (function () {
   const MAX_HOSTS = 40;
   const HOST_INDEX_MAX = 400;
 
-  // host -> {referer, origin, id}. Kept across calls because a rule is
-  // session-scoped: re-installing the same value would be wasted work.
-  const installed = new Map();
+  const RULE_ID_START = 2_000_000;
+  const RULE_ID_END = RULE_ID_START + 999;
+  const MAX_SESSION_RULES = 128;
+  const RULE_TTL_MS = 30 * 60 * 1000;
+  const TIMES_KEY = 'msRefererRuleTimes';
+
+  const installed = new Map(); // host -> {referer, origin, id, at}
+  let pending = Promise.resolve();
+  let timesLoaded = false;
   // host -> captured player headers ([{name, value}]), filled by background.js
   // for every request the player itself made.
   const hostHeaders = new Map();
@@ -48,7 +37,7 @@ const MediaSniperRefererRules = (function () {
     try {
       const c = typeof chrome !== 'undefined' ? chrome : null;
       const api = c && c.declarativeNetRequest;
-      if (!api || typeof api.updateSessionRules !== 'function') return null;
+      if (!api || typeof api.updateSessionRules !== 'function' || typeof api.getSessionRules !== 'function') return null;
       return api;
     } catch (e) { return null; }
   }
@@ -144,27 +133,38 @@ const MediaSniperRefererRules = (function () {
     return originUrl.origin;
   }
 
-  // Stable per-host rule id, so a worker restart re-installs the same rule
-  // instead of leaving the old one behind.
-  function ruleIdFor(host) {
+  // The old allocator had no reserved range. Match both its ID and its rule
+  // shape before treating a rule outside the reserved range as ours.
+  function legacyId(host) {
     let hash = 2166136261;
-    for (let i = 0; i < host.length; i++) {
-      hash ^= host.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
+    for (let i = 0; i < host.length; i++) hash = Math.imul(hash ^ host.charCodeAt(i), 16777619);
     return 1 + (Math.abs(hash) % 2147483000);
   }
 
-  function ruleFor(host, values, extensionId) {
+  function ownedId(id) {
+    return id >= RULE_ID_START && id <= RULE_ID_END;
+  }
+
+  function ruleHost(rule) {
+    const match = /^\|\|([^|^]+)\^$/.exec(rule.condition?.urlFilter || '');
+    if (!match || hostOf('https://' + match[1]) !== match[1]) return null;
+    const types = rule.condition.resourceTypes || [];
+    const headers = rule.action?.requestHeaders || [];
+    if (rule.priority !== 1 || rule.action?.type !== 'modifyHeaders' ||
+        types.length !== RESOURCE_TYPES.length || !RESOURCE_TYPES.every((type) => types.includes(type)) ||
+        ![1, 2].includes(headers.length) || headers[0].header !== 'referer' ||
+        headers.some((h) => h.operation !== 'set') || (headers[1] && headers[1].header !== 'origin')) return null;
+    return match[1];
+  }
+
+  function ruleFor(id, host, values, extensionId) {
     const requestHeaders = [{ header: 'referer', operation: 'set', value: values.referer }];
     if (values.origin) requestHeaders.push({ header: 'origin', operation: 'set', value: values.origin });
-    const condition = { urlFilter: '||' + host + '^', resourceTypes: RESOURCE_TYPES };
-    if (extensionId) condition.initiatorDomains = [extensionId];
     return {
-      id: ruleIdFor(host),
+      id: id,
       priority: 1,
       action: { type: 'modifyHeaders', requestHeaders: requestHeaders },
-      condition: condition,
+      condition: { urlFilter: '||' + host + '^', resourceTypes: RESOURCE_TYPES, initiatorDomains: [extensionId] },
     };
   }
 
@@ -175,28 +175,128 @@ const MediaSniperRefererRules = (function () {
     return null;
   }
 
-  async function addRule(api, rule) {
-    try {
-      await api.updateSessionRules({ removeRuleIds: [rule.id], addRules: [rule] });
-      return true;
-    } catch (e) {
-      // A rule Chrome refuses as a whole (an unsupported condition member, an
-      // older Chrome that does not know initiatorDomains for our own requests):
-      // retry without the scope instead of losing the header.
-      if (!rule.condition.initiatorDomains) return false;
-      const wide = Object.assign({}, rule, { condition: Object.assign({}, rule.condition) });
-      delete wide.condition.initiatorDomains;
-      try {
-        await api.updateSessionRules({ removeRuleIds: [rule.id], addRules: [wide] });
-        return true;
-      } catch (e2) { return false; }
-    }
+  function serialize(task) {
+    const result = pending.then(task);
+    pending = result.catch(function () {});
+    return result;
   }
 
-  // entries: [{url, pageUrl, headers}] - the media URLs about to be fetched.
-  // Returns the hosts a rule now exists for (empty when nothing was needed).
-  async function ensure(entries) {
-    const api = dnrApi();
+  async function loadTimes() {
+    if (timesLoaded) return {};
+    try {
+      const result = await chrome.storage?.session?.get(TIMES_KEY);
+      return result?.[TIMES_KEY] || {};
+    } catch (_) { return {}; }
+  }
+
+  async function saveTimes() {
+    const times = {};
+    for (const [host, entry] of installed) times[entry.id] = { host, at: entry.at };
+    try { await chrome.storage?.session?.set({ [TIMES_KEY]: times }); } catch (_) { /* DNR remains authoritative */ }
+  }
+
+  function hasActiveWork() {
+    return globalThis.MediaSniperLifecycle?.hasActiveWork?.() || false;
+  }
+
+  function isScoped(rule, ownId) {
+    const domains = rule.condition?.initiatorDomains;
+    // With no runtime ID, remove known wide rules but leave existing scoped
+    // rules untouched until we can verify which initiator owns them.
+    return domains?.length === 1 && !!domains[0] && (!ownId || domains[0] === ownId);
+  }
+
+  async function reconcile(api, ownId, wanted) {
+    const rules = await api.getSessionRules();
+    const times = await loadTimes();
+    const now = Date.now();
+    const busy = hasActiveWork();
+    const remove = [];
+    const next = new Map();
+    for (const rule of rules) {
+      const host = ruleHost(rule);
+      if (!ownedId(rule.id) && (!host || rule.id !== legacyId(host))) continue;
+      if (!isScoped(rule, ownId)) { remove.push(rule.id); continue; }
+      if (!host) { if (!busy && ownId) remove.push(rule.id); continue; }
+      const headers = rule.action.requestHeaders;
+      const saved = times[rule.id];
+      const current = installed.get(host);
+      const at = current?.id === rule.id ? current.at :
+        (saved?.host === host && Number.isFinite(saved.at) ? saved.at : now);
+      if (!busy && ownId && now - at >= RULE_TTL_MS) { remove.push(rule.id); continue; }
+      // Prefer the allocated rule if both generations exist for one host.
+      const existing = next.get(host);
+      if (existing && !ownedId(rule.id)) { if (!busy) remove.push(rule.id); continue; }
+      if (existing && !busy) remove.push(existing.id);
+      next.set(host, { referer: headers[0].value, origin: headers[1]?.value || null, id: rule.id, at });
+    }
+    if (!busy && ownId && next.size > MAX_SESSION_RULES) {
+      const excess = oldestRules(next, wanted).slice(0, next.size - MAX_SESSION_RULES);
+      for (const [host, entry] of excess) { next.delete(host); remove.push(entry.id); }
+    }
+    if (remove.length) await api.updateSessionRules({ removeRuleIds: remove });
+    timesLoaded = true;
+    installed.clear();
+    for (const [host, entry] of next) installed.set(host, entry);
+    const removed = new Set(remove);
+    return { occupied: new Set(rules.filter((rule) => !removed.has(rule.id)).map((rule) => rule.id)), removed: remove.length };
+  }
+
+  function oldestRules(entries, wanted) {
+    return Array.from(entries).filter(([host]) => !wanted.has(host)).sort((a, b) => a[1].at - b[1].at);
+  }
+
+  function availableId(occupied) {
+    for (let id = RULE_ID_START; id <= RULE_ID_END; id++) if (!occupied.has(id)) return id;
+    return null;
+  }
+
+  async function addRule(api, rule, removeRuleIds) {
+    try {
+      await api.updateSessionRules({ removeRuleIds, addRules: [rule] });
+      return true;
+    } catch (_) { return false; }
+  }
+
+  async function applyWanted(api, ownId, wanted, occupied) {
+    const applied = [];
+    for (const [host, values] of wanted) {
+      const current = installed.get(host);
+      if (current && current.referer === values.referer && current.origin === values.origin) {
+        current.at = Date.now();
+        applied.push(host);
+        continue;
+      }
+      const atCapacity = !current && installed.size >= MAX_SESSION_RULES;
+      const victim = atCapacity && !hasActiveWork() ? oldestRules(installed, wanted)[0] : null;
+      if (atCapacity && !victim) continue;
+      const id = (current && ownedId(current.id) ? current.id : availableId(occupied)) ?? victim?.[1].id;
+      if (id == null || !ownedId(id)) continue;
+      const removedId = current?.id ?? victim?.[1].id;
+      if (!await addRule(api, ruleFor(id, host, values, ownId), removedId == null ? [] : [removedId])) continue;
+      if (victim) installed.delete(victim[0]);
+      occupied.delete(removedId);
+      occupied.add(id);
+      installed.set(host, { ...values, id, at: Date.now() });
+      applied.push(host);
+    }
+    return applied;
+  }
+
+  // Remove stale owned rules only. Returns the number successfully removed.
+  function cleanup() {
+    return serialize(async function () {
+      const api = dnrApi();
+      if (!api) return 0;
+      const result = await reconcile(api, extensionId(), new Set());
+      await saveTimes();
+      return result.removed;
+    }).catch(function () { return 0; });
+  }
+
+  // entries: [{url, pageUrl, headers}] - media URLs about to be fetched.
+  // Returns hosts with a successfully installed or reused scoped rule.
+  function ensure(entries) {
     const list = Array.isArray(entries) ? entries : [entries];
     const wanted = new Map(); // host -> values
     for (const entry of list) {
@@ -208,23 +308,15 @@ const MediaSniperRefererRules = (function () {
       if (!referer) continue;
       wanted.set(host, { referer: referer, origin: originFor(entry.url, entry.headers) });
     }
-    const applied = [];
-    for (const [host, values] of wanted) {
-      const current = installed.get(host);
-      if (current && current.referer === values.referer && current.origin === values.origin) {
-        applied.push(host);
-        continue;
-      }
-      // Without the API (permission not granted, non-DNR browser) the header
-      // simply cannot be set - remember nothing, the fetch behaves as before.
-      if (!api) continue;
-      const rule = ruleFor(host, values, extensionId());
-      if (await addRule(api, rule)) {
-        installed.set(host, { referer: values.referer, origin: values.origin, id: rule.id });
-        applied.push(host);
-      }
-    }
-    return applied;
+    return serialize(async function () {
+      const api = dnrApi();
+      if (!api || !wanted.size) return [];
+      const ownId = extensionId();
+      const result = await reconcile(api, ownId, wanted);
+      const applied = ownId ? await applyWanted(api, ownId, wanted, result.occupied) : [];
+      await saveTimes();
+      return applied;
+    }).catch(function () { return []; });
   }
 
   // Convenience for the job paths: every URL the job will fetch, deduped per
@@ -237,12 +329,15 @@ const MediaSniperRefererRules = (function () {
 
   function snapshot() {
     const out = {};
-    installed.forEach(function (v, host) { out[host] = v; });
+    installed.forEach(function ({ referer, origin, id }, host) {
+      Object.defineProperty(out, host, { value: { referer, origin, id }, enumerable: true });
+    });
     return out;
   }
 
   function reset() {
     installed.clear();
+    timesLoaded = false;
     hostHeaders.clear();
   }
 
@@ -254,8 +349,9 @@ const MediaSniperRefererRules = (function () {
     originFor: originFor,
     derivedReferer: derivedReferer,
     hostOf: hostOf,
-    ruleFor: ruleFor,
-    ruleIdFor: ruleIdFor,
+    cleanup: cleanup,
+    MAX_SESSION_RULES: MAX_SESSION_RULES,
+    RULE_TTL_MS: RULE_TTL_MS,
     snapshot: snapshot,
     reset: reset,
   };

@@ -12,12 +12,19 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
 
   const EXT_KIND = {
     mp4: 'video', m4v: 'video', webm: 'video', mkv: 'video', avi: 'video',
-    mov: 'video', flv: 'video', ogv: 'video',
+    mov: 'video', flv: 'video', ogv: 'video', '3gp': 'video', mpg: 'video', mpeg: 'video',
     mp3: 'audio', m4a: 'audio', aac: 'audio', ogg: 'audio', opus: 'audio',
     wav: 'audio', flac: 'audio',
     m3u8: 'hls', mpd: 'dash',
     ts: 'ts', m4s: 'ts', fmp4: 'ts',
   };
+
+  const SOURCE_ORIGIN_HEADER = 'x-media-sniper-source-origin';
+
+  function captureAllowedName(name) {
+    // Arbitrary X-* headers often contain unrelated API/session/CSRF tokens.
+    return /^(authorization|referer|origin)$/i.test(String(name || ''));
+  }
 
   const MAX_URL_LENGTH = 4096;
 
@@ -158,10 +165,25 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
     return false;
   }
 
+  // Playlists and fragment-only formats are inputs, never output suffixes.
+  function allowedSaveExtension(value) {
+    const ext = typeof value === 'string' ? value.toLowerCase() : '';
+    const kind = EXT_KIND[ext];
+    return kind === 'video' || kind === 'audio' || ext === 'ts' ? ext : null;
+  }
+
+  function saveExtensionForItem(item) {
+    const kind = item.kind || kindFromContentType(item.contentType, item.url);
+    const assembled = kind === 'hls' || kind === 'hls-audio' || kind === 'dash';
+    return allowedSaveExtension(item.ext) || allowedSaveExtension(classifyUrl(item.url).ext) ||
+      (!assembled && allowedSaveExtension(extFromContentType(item.contentType, item.url))) ||
+      (Object.prototype.hasOwnProperty.call(DEFAULT_EXT, kind) ? DEFAULT_EXT[kind] : 'bin');
+  }
+
   function filenameForItem(item, rootFolder) {
     // flat filename, saved directly into the user's Downloads folder
     // (or <rootFolder>/name.ext when a root folder is configured)
-    const ext = item.ext || DEFAULT_EXT[item.kind] || 'bin';
+    const ext = saveExtensionForItem(item);
     let base = '';
     if (item.title) base = sanitizeFilename(item.title, '');
     if (!base && item.url && item.url.indexOf('blob:') === 0) {
@@ -468,7 +490,7 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
   // its compiled allowed_segment_extensions list ("URL ... is not in
   // allowed_segment_extensions ... Error opening input: Invalid data found when
   // processing input"), and masked extensions are a normal shape on streaming
-  // CDNs: hianime's segments are served as .jpg/.html/.js/.css/.txt/.png/.webp.
+  // CDNs that disguise media segments as .jpg/.html/.js/.css/.txt/.png/.webp.
   // Nothing about those URLs can be changed server-side (they may be signed),
   // so the extension is added where the demuxer looks and nowhere else: a
   // fragment. The check reads the last dot of the whole URI, and a fragment is
@@ -1075,6 +1097,10 @@ var MediaSniperLogic = globalThis.MediaSniperLogic || (function () {
     isConcreteMetadataUrl: isConcreteMetadataUrl,
     sanitizeFilename: sanitizeFilename,
     filenameForItem: filenameForItem,
+    allowedSaveExtension: allowedSaveExtension,
+    saveExtensionForItem: saveExtensionForItem,
+    SOURCE_ORIGIN_HEADER: SOURCE_ORIGIN_HEADER,
+    captureAllowedName: captureAllowedName,
     sanitizeRootFolder: sanitizeRootFolder,
     isBlacklisted: isBlacklisted,
     itemKey: itemKey,

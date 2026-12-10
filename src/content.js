@@ -286,11 +286,14 @@
 
   // ---- bridge -> background relay ------------------------------------------
   window.addEventListener('message', function (ev) {
+    // Same-window MAIN-world adapters are expected; other frames are not.
+    if (ev.source !== window || ev.origin !== window.location.origin) return;
     const d = ev.data;
     if (!d) return;
     if (d.source === 'media-sniper-yt' && d.type === 'yt-formats') {
-      // YouTube adapter (page world) extracted the real downloadable formats
-      (d.items || []).forEach(function (it) { queueReport(it); });
+      // Match the service worker's per-report limit before queueing.
+      if (!Array.isArray(d.items) || d.items.length > 500) return;
+      d.items.forEach(function (it) { queueReport(it); });
       return;
     }
     if (d.source !== MARKER) return;

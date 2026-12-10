@@ -32,8 +32,8 @@ Sniper の実装を**処理単位ごと**に対比した棚卸しです。目的
 
 | | |
 |---|---|
-| VDH | メディア取得要求を `webRequest` で観測し、プレイヤーが送ったヘッダを再現する (bundle 内に `sent_headers` 相当の保持と jsfetch への引き渡し) |
-| Media Sniper | `onSendHeaders` で `referer`/`origin`/`authorization`/`x-*` を URL キーで保持し、jsfetch・fallback・セグメント取得で再生 (`headersFor`)。クロスオリジンでは referer/origin を落とす |
+| VDH | メディア取得要求を `webRequest` で観測し、プレイヤーが送ったヘッダを保持して再現する (内部のメディア取得経路へ引き渡す仕組みをバンドル内に持つ) |
+| Media Sniper | `onSendHeaders` で `referer`/`origin`/`authorization`/`x-*` を URL キーで保持し、内部フェッチ・fallback・セグメント取得で再生 (`headersFor`)。クロスオリジンでは referer/origin を落とす |
 | 判定 | **同等**。cookie は両者ともブラウザセッション依存 (`credentials: 'include'`) |
 
 ### 3. HLS 解析
@@ -48,23 +48,23 @@ Sniper の実装を**処理単位ごと**に対比した棚卸しです。目的
 
 | | |
 |---|---|
-| VDH | `-f dash -mpd_video_idx <entry> -i jsfetch:<mpd>` を ffmpeg に渡し、表現の選択を ffmpeg の dash demuxer に任せる (`download_worker/main.js`) |
+| VDH | MPD と表現の選択肢を ffmpeg に渡し、表現の選択を ffmpeg の dash demuxer に任せる |
 | Media Sniper | 自前で MPD を解析し (`src/dash-inheritance.js`)、選択した映像/音声トラックのセグメントを取得して mux |
-| 判定 | **実装が違うが同等**。ffmpeg 内で完結させる VDH 方式は入力が jsfetch のストリームのままなので入力サイズの制約が無い。Media Sniper は 2026-09-16 に mux 入力を block reader device 化して同じ性質を得た (下記 8) |
+| 判定 | **実装が違うが同等**。ffmpeg 内で完結させる VDH 方式は入力が内部フェッチのストリームのままなので入力サイズの制約が無い。Media Sniper は 2026-09-16 に mux 入力を block reader device 化して同じ性質を得た (下記 8) |
 
 ### 5. セグメント取得の主体
 
 | | |
 |---|---|
-| VDH | 主に ffmpeg 自身 (jsfetch プロトコル)。セグメント単位の検証は `writeFile` + `ff_init_demuxer_file` で行い、期待する映像/音声が無ければ `bad_segment` (`download_worker/main.js`) |
-| Media Sniper | HLS は ffmpeg の jsfetch、DASH/音声のみの HLS/remote fallback は自前 (`src/offscreen-streaming.js`)。**セグメント単位の破損検出は無い** |
+| VDH | 主に ffmpeg 自身 (ネットワーク取得は拡張内ネットワーク層へ橋渡しするカスタムプロトコル)。セグメント単位の検証はメモリ内ファイルへの demux 試行で行い、期待する映像/音声が無ければ破損セグメントとして扱う |
+| Media Sniper | HLS は ffmpeg のカスタムプロトコル、DASH/音声のみの HLS/remote fallback は自前 (`src/offscreen-streaming.js`)。**セグメント単位の破損検出は無い** |
 | 判定 | 取得は**同等**、破損検出は**未対応** (下記 13) |
 
 ### 6. ffmpeg の実行環境
 
 | | |
 |---|---|
-| VDH | 専用 Worker (`download_worker/main.js`)。このため OPFS の同期アクセスハンドルなど Worker 専用 API が使える |
+| VDH | 専用 Worker。このため OPFS の同期アクセスハンドルなど Worker 専用 API が使える |
 | Media Sniper | offscreen document (`src/offscreen.js` を module script として読み込み)。`noworker: true` で wasm を読み、ライブ録画中は keepalive port で service worker を起こし続ける |
 | 判定 | **実装が違うが同等**。同期アクセスハンドルは offscreen 文書では使えないため、出力は非同期書き込みのバッチ化で同等の速度にしている (下記 8) |
 
@@ -72,32 +72,32 @@ Sniper の実装を**処理単位ごと**に対比した棚卸しです。目的
 
 | | |
 |---|---|
-| VDH | `-analyzeduration 10M -f hls -i jsfetch:<video>` (+ `-i jsfetch:<audio>` / `-i jsfetch:<subtitle>`)、`-c:v copy -c:a copy`、`-avoid_negative_ts`、字幕は `-c:s mov_text` か `copy` + `language=` メタデータ |
-| Media Sniper | `-protocol_whitelist file,data,jsfetch,crypto,http,https -analyzeduration 10M -f hls -i jsfetch:<media>`、別レンディション音声は 2 本目の `-i` + `-map 0:v:0 -map 1:a:0?`、`-c copy`、`-avoid_negative_ts make_zero`。ライブは `-movflags frag_keyframe+empty_moov+default_base_moof` と `-bsf:a aac_adtstoasc` (2026-09-16 追加) |
+| VDH | 高めの `-analyzeduration` と `-f hls` で映像入力を開き (+ 別音声/字幕は追加入力)、`-c:v copy -c:a copy`、`-avoid_negative_ts`、字幕は `-c:s mov_text` か `copy` + `language=` メタデータ |
+| Media Sniper | `-protocol_whitelist file,data,<内部フェッチプロトコル>,crypto,http,https -analyzeduration 10M -f hls -i <内部プロトコル>:<media>`、別レンディション音声は 2 本目の `-i` + `-map 0:v:0 -map 1:a:0?`、`-c copy`、`-avoid_negative_ts make_zero`。ライブは `-movflags frag_keyframe+empty_moov+default_base_moof` と `-bsf:a aac_adtstoasc` (2026-09-16 追加) |
 | 判定 | 映像/音声は**同等**、字幕は**未対応**。ライブの `-bsf:a aac_adtstoasc` は VDH バンドルには見当たらず、ffmpeg のバージョン差で自動挿入に頼れないビルドでの必須回避策 |
 
 ### 8. 出力 I/O とダウンロード受け渡し
 
 | | |
 |---|---|
-| VDH | 出力は `mkwriterdev` + 自前 writer クラス。`createSyncAccessHandle()` で得た OPFS ハンドルへ `write(data, {at: position})`。完成後は blob URL とダウンロード ID を対応づけて保存 |
-| Media Sniper | `mkwriterdev` + OPFS sink (`src/offscreen-streaming.js` の `createOutputSink`)。連続する muxer 書き込みを 8 MiB 単位にまとめて `createWritable().write({position, data})` に渡し、完成物は disk-backed な `File` URL のまま `chrome.downloads.download` へ渡す |
+| VDH | 出力は libav の writer device + 自前 writer クラス。`createSyncAccessHandle()` で得た OPFS ハンドルへ位置指定で書き込む。完成後は blob URL とダウンロード ID を対応づけて保存 |
+| Media Sniper | libav の writer device + OPFS sink (`src/offscreen-streaming.js` の `createOutputSink`)。連続する muxer 書き込みを 8 MiB 単位にまとめて `createWritable().write({position, data})` に渡し、完成物は disk-backed な `File` URL のまま `chrome.downloads.download` へ渡す |
 | 判定 | **実装が違うが同等**。2026-09-16 までは「全書き込みをメモリに溜めて最後に Blob を 1 個作る」実装で、768 MiB を超えると失敗していた (実測 1.19 GB の保存で解消を確認) |
 
 ### 9. 進捗
 
 | | |
 |---|---|
-| VDH | `ffmpeg_get_out_time_ms()` / `ffmpeg_get_total_size_bytes()` をポーリングして `download_progress` を送る |
-| Media Sniper | 同じ API は**バンドルに存在しない** (0 箇所) ため、sink の書き込みバイト数と jsfetch の要求数/受信バイトから自前で進捗を作り、`ms-offscreen-progress` → job → popup へ流す |
+| VDH | libav がエクスポートする進捗 API (変換済み出力時間・総バイト数) をポーリングして UI 側へ進捗イベントを送る |
+| Media Sniper | 同種の API は**バンドルに存在しない**ため、sink の書き込みバイト数と内部フェッチの要求数/受信バイトから自前で進捗を作り、`ms-offscreen-progress` → job → popup へ流す |
 | 判定 | **実装が違うが同等** (むしろ実測値が正しい) |
 
 ### 10. 実行中ジョブの停止 (中断)
 
 | | |
 |---|---|
-| VDH | `ffmpeg_interrupt` を含む libav ビルドを使い、実行中の ffmpeg を中断できる |
-| Media Sniper | バンドルに `ffmpeg_interrupt` も module 直下の `abortController` も無い。2026-09-16 に「開いている jsfetch 応答を cancel + 以後の要求を拒否」で中断を実装 (`abortFfmpegJob`) |
+| VDH | 実行中の ffmpeg を中断できる専用 API を含む libav ビルドを使う |
+| Media Sniper | バンドルに中断 API も module 直下の `abortController` も無い。2026-09-16 に「開いている内部フェッチ応答を cancel + 以後の要求を拒否」で中断を実装 (`abortFfmpegJob`) |
 | 判定 | 以前は **Media Sniper が劣る** (停止ボタンが実質無効) → 現在は**実装が違うが同等** |
 
 ### 11. ライブ録画 (DVR)
@@ -120,7 +120,7 @@ Sniper の実装を**処理単位ごと**に対比した棚卸しです。目的
 
 | | |
 |---|---|
-| VDH | セグメントを MEMFS に置いて demux を試し、期待する映像/音声が無ければ `bad_segment` として扱う |
+| VDH | セグメントをメモリ内ファイルに置いて demux を試し、期待する映像/音声が無ければ破損セグメントとして扱う |
 | Media Sniper | ffmpeg の demux/mux エラーと、interrupted ダウンロードの認証付き fallback 経路で代替。セグメント単位の判定は行わない |
 | 判定 | **未対応** (実害が出た場合の追加候補) |
 
@@ -157,29 +157,29 @@ Sniper の実装を**処理単位ごと**に対比した棚卸しです。目的
 
 1. **出力のメモリ組み立て** → OPFS sink (連続書き込みの 8 MiB バッチ、disk-backed `File` URL を Downloads へ)。実測 1,192,552,190 バイトの保存に成功。
 2. **進捗が 0s/0B のまま** → 実在する値 (書き込みバイト、fetch 数) に置換。
-3. **停止が効かない** → jsfetch cancel + 停止中ジョブの fetch 拒否 (jsfetch が `FetchWithRetry` ではなく素の `fetch` を呼ぶため、拒否は global fetch 側に置く)。実測: 停止操作の直後 (0.0 秒) に Downloads へ。
+3. **停止が効かない** → 内部フェッチ応答の cancel + 停止中ジョブの fetch 拒否 (内部フェッチ層が retry 付きヘルパではなく素の `fetch` を呼ぶため、拒否は global fetch 側に置く)。実測: 停止操作の直後 (0.0 秒) に Downloads へ。
 4. **ライブ録画が即死** → `-bsf:a aac_adtstoasc` を TS ライブに限定して付与 (この muxer は ADTS→ASC を自動変換しない)。無人で小さい成果物は失敗として報告。実測: 22 秒の部分録画が再生可能。
-5. **mux 入力のメモリ上限 (384 MiB)** → `mkblockreaderdev` + `onblockread` による disk-backed 入力 (ffmpeg は OPFS ファイルを直接読む)。実装上の必須条件: libav はデバイスのバッファ表を **MEMFS ノード名**で引くため、デバイス登録名・ffmpeg に渡すパス・`ff_block_reader_dev_send` の名前をすべて同じ「素の名前」(`v.mp4`) に揃える必要がある。パス (`/v.mp4`) で登録すると読み出しが EAGAIN のまま無限に待つ (実測で踏んだ)。実測: 794,370,663 バイト (映像+音声の合計が旧上限超) の DASH mux が成功、ffprobe で映像+音声、duration 200.02 秒。
+5. **mux 入力のメモリ上限 (384 MiB)** → libav の block reader device による disk-backed 入力 (ffmpeg は OPFS ファイルを直接読む)。実装上の必須条件: libav はデバイスのバッファ表を **MEMFS ノード名**で引くため、デバイス登録名・ffmpeg に渡すパス・読み出し通知に使う名前をすべて同じ「素の名前」(`v.mp4`) に揃える必要がある。パス (`/v.mp4`) で登録すると読み出しが EAGAIN のまま無限に待つ (実測で踏んだ)。実測: 794,370,663 バイト (映像+音声の合計が旧上限超) の DASH mux が成功、ffprobe で映像+音声、duration 200.02 秒。
 
 ## 2026-09-16 に埋めた差 (第3弾: HLS の URI 解決と2ソース mux)
 
-実例: `https://x.com/CuteIdolSunna/status/2099586589567451609` の動画は VDH では落ちせて、
+実例: `https://x.com/<user>/status/<id>` という形の投稿動画は VDH では落ちて、
 media sniper では `ffmpeg job failed: ffmpeg failed (rc=-1)` になった。原因は2つで、どちらも
 「ffmpeg に任せていた部分」にあった。
 
-9. **playlist 内 URI の解決** → VDH の worker には `m3u8-parser` が同梱されていて、HLS は
-   「jsfetch に丸投げする経路」と「自分で playlist を解析して segment を取得する経路」の2本を持つ。
-   media sniper は前者しか持たず、ffmpeg の HLS demuxer が `jsfetch:https://host/...` を入力に
-   ルート相対 URI (`URI="/amplify_video/..."`) を解決すると **ホストが落ちて**
-   `jsfetch:/amplify_video/...` になり、全 nested fetch が失敗して
+9. **playlist 内 URI の解決** → VDH の worker には m3u8 のパーサが同梱されていて、HLS は
+   「カスタムプロトコル入力として ffmpeg に丸投げする経路」と「自分で playlist を解析して segment を取得する経路」の2本を持つ。
+   media sniper は前者しか持たず、ffmpeg の HLS demuxer が `<プロトコル>:https://host/...` 形の入力に
+   ルート相対 URI (`URI="/path/..."`) を解決すると **ホストが落ちて**
+   `<プロトコル>:/path/...` になり、全 nested fetch が失敗して
    `Output file does not contain any stream` → rc=-1 で終わっていた (相対 URI は偶然通るため
    これまで隠れていた)。修正: `L.rewriteHlsUrisAbs` で segment / `EXT-X-MAP` / AES-128
-   `EXT-X-KEY` の URI をすべて絶対 `jsfetch:` URL に解決し、ローカルの playlist を ffmpeg に渡す。
-   実測: 同一 X マニフェストで 1080x1920 h264 が rc=0。
-10. **2ソース (映像+別レンディション音声) の mux** → VDH は `-i jsfetch:<video> -i jsfetch:<audio>`
-    を渡す。この libav ビルドでは **ネットワーク入力2本を同時に開けない** (2本目の最初の segment が
+   `EXT-X-KEY` の URI をすべて絶対 URL に解決し、ローカルの playlist を ffmpeg に渡す。
+   実測: 同一マニフェストで 1080x1920 h264 が rc=0。
+10. **2ソース (映像+別レンディション音声) の mux** → VDH は映像と音声を2本のネットワーク入力
+    として ffmpeg に渡す。この libav ビルドでは **ネットワーク入力2本を同時に開けない** (2本目の最初の segment が
     開けない = `Error when loading first segment`)。media sniper は音声トラック (小さい) を自前で
-    取得してローカルファイル化し、`-i <video playlist(jsfetch)> -i <audio file>` で mux する。
+    取得してローカルファイル化し、`-i <video playlist> -i <audio file>` で mux する。
     実測: 映像 1080x1920 + 音声 AAC stereo、8.04 秒の MP4 が1本生成。
 11. **失敗理由の可視化** → ffmpeg の stderr を捨てていたため、失敗は常に `ffmpeg failed (rc=-1)` と
     しか出なかった。末尾ログを保持し、URL のクエリを伏せて失敗メッセージに添える (DevTools にも失敗時のみ出力)。
@@ -192,7 +192,7 @@ media sniper では `ffmpeg job failed: ffmpeg failed (rc=-1)` になった。�
 ## 2026-09-16 に埋めた差 (第4弾: サイト別アダプタの置き換え)
 
 13. **サイト別アダプタ** → VDH は sites ごとの content script (facebook / instagram / vk /
-    ok.ru / bilibili / iq / canva / chaturbate / twitcasting / vimeo / kick / youtube) を持ち、
+    ok.ru / bilibili / iq / canva / twitcasting / vimeo / kick / youtube など十数サイト) を持ち、
     プレイヤーが DOM に出さないメディア URL を拾う。media sniper 側にこれが無い理由は2つ:
     (a) MSE プレイヤーはマニフェストを DOM に置かない、(b) **許可していないホストへの要求は
     webRequest に見えない** (VDH は `<all_urls>` なのでこの制約が無い)。
@@ -223,8 +223,8 @@ media sniper では `ffmpeg job failed: ffmpeg failed (rc=-1)` になった。�
 
 ## 2026-09-16 に埋めた差 (第5弾: 処理単位の横断チェック)
 
-VDH のバンドルから処理分岐を機械的に抜き出し (`m3u8_*` / `youtube_*` / `-f hls|dash|webvtt` /
-muxer 名)、こちらの経路と突き合わせた。見つかった実害は1件。
+VDH のバンドルから処理分岐を機械的に抜き出し (HLS の経路分岐 / YouTube 固有処理 /
+ffmpeg に渡す demuxer ・muxer 名)、こちらの経路と突き合わせた。見つかった実害は1件。
 
 15. **SegmentList 形式の DASH** → VDH は ffmpeg の dash demuxer に任せるので通る。media sniper の
     自前 MPD パーサは `<SegmentURL>` を見ておらず、SegmentTemplate が無い manifest は
@@ -248,21 +248,21 @@ muxer 名)、こちらの経路と突き合わせた。見つかった実害は1
 このパスで「未対応」と確定したもの (VDH にあり):
 
 - **live DASH** (`type="dynamic"`) — 自前パーサが 0 セグメント。ライブは HLS のみ対応。
-- **プレビュー用の短いクリップ** (`m3u8_video_preview` / `youtube_video_preview`) — VDH のダウンロード前確認用。
+- **プレビュー用の短いクリップ** — VDH のダウンロード前確認用の、先頭数秒だけ切り出す処理。
 - **形式変換** (mp3 / mkv / webm / ogg / flv、字幕 mux `-f webvtt`、`libmp3lame` 等) — 現行 libav は
   エンコーダを1つも有効にしていないため原理的に不可 (字幕と同じ根)。
-- **YouTube のスロットリング対策** (`youtube_throttle`) — こちらは直接取得。速度差はあり得るが取得は可能。
+- **YouTube のスロットリング対策** — VDH は帯域制限を受けにくい経路の取得を行う。こちらは直接取得。速度差はあり得るが取得は可能。
 - UI 面 (履歴・詳細・サイドパネル・スマート命名・字幕翻訳・コンパニオンアプリ連携)。
 
 ## 残差
 
 - **字幕 (12)**: 未対応。しかも現行 libav 成果物には **エンコーダが 1 つも入っていない** (`--enable-encoder=...` が configure に無い) ため、`-c:s mov_text` が使えない。実装するには (a) libav を `--enable-encoder=mov_text` (および入力側の webvtt parser/decoder) 付きで再ビルドして PROVENANCE / THIRD_PARTY_NOTICES を更新し、(b) variant の `SUBTITLES` グループ解析 → 字幕レンディションを OPFS の `.vtt` に組み立て → device 入力として `-map 2:s:0 -c:s mov_text -metadata:s:s:0 language=...` を付与する、の 2 段階が必要。VP9/AV1 など他コーデックの再エンコードが必要な用途にも同じ前提が効く。
 - **セグメント単位の破損検出 (13)**: 現状は ffmpeg のエラーに依存。必要になった時点で、セグメント取得経路に「demux して期待ストリームの有無を見る」検証を足す。
-- **DASH の表現選択 (4)**: 能力差は解消済み (上記 5 の device 入力 + 自前トラック取得)。ffmpeg の `-mpd_video_idx` 相当の「表現だけ指定して残りは ffmpeg に任せる」最適化は行っていないが、結果は同等。
+- **DASH の表現選択 (4)**: 能力差は解消済み (上記 5 の device 入力 + 自前トラック取得)。ffmpeg の「表現だけ指定して残りは demuxer に任せる」最適化は行っていないが、結果は同等。
 
 ## 検証
 
-- 単体: `npm test` (29 ファイル。`background` 212 / `popup-save-feedback` 119 / `offscreen-streaming` 66 / `offscreen-regressions` 55 / `host-access` 40 / `thumbnail-content` 18 / `pack-manifest` 5 に今回の回帰テストを追加)
+- 単体: `npm test` (33 ファイル。`background` 212 / `popup-save-feedback` 119 / `offscreen-streaming` 66 / `offscreen-regressions` 55 / `host-access` 40 / `thumbnail-content` 18 / `pack-manifest` 5 に今回の回帰テストを追加)
 - 実機 E2E: `scripts/run_e2e.py` (direct / HLS / AES-128 / 認証付き HLS / OPFS / worker 再起動復元)、
   `scripts/e2e_large_output_test.py` (1.19 GB の成果物)、
   `scripts/e2e_live_recording_test.py` (ライブ録画 → 停止 → 部分ファイルの再生確認)、

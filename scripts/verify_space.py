@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""E2E against the REAL X Spaces replay playlist the user reported
-(x.com/Feel_Good__Inc_/status/2083094081656537286): detection must surface
+"""E2E against a real X Spaces replay playlist: detection must surface
 one 'hls-audio' item (no master exists), and saving must produce a real .aac
-file in ~/Downloads with the full 48-minute body.
+file in ~/Downloads with the full body.
+
+The target is a signed, expiring CDN playlist URL of a specific replay, so it
+is never committed: pass it via the MEDIA_SNIPER_TEST_SPACE_PLAYLIST
+environment variable. Without it the script exits with usage instructions.
 
 Note on detection: the real x.com page player fetches the playlist with
 Origin: https://x.com (200). Our fixture page's origin gets a 403 from the
@@ -14,10 +17,11 @@ import json, os, sys, time, urllib.request
 CDP = 'http://127.0.0.1:9222'
 DL = os.path.expanduser('~/Downloads')
 FIX = 'http://127.0.0.1:8901'
-SPACE = ('https://prod-fastly-ap-northeast-1.video.pscp.tv/Transcoding/v1/hls/'
-         'ABYh7-M-UptaX3ukpqJp-QAV91LLZO6tk5kAeXdVF0bGzsriEif49i_mu_0-rXlDqC10njro8uvBhskrGoMq7A/'
-         'non_transcode/ap-northeast-1/periscope-replay-direct-prod-ap-northeast-1-public/'
-         'audio-space/playlist_16661257885387052060.m3u8?type=replay')
+SPACE = os.environ.get('MEDIA_SNIPER_TEST_SPACE_PLAYLIST', '').strip()
+if not SPACE:
+    print('usage: MEDIA_SNIPER_TEST_SPACE_PLAYLIST=https://<host>/.../playlist.m3u8 '
+          'python3 scripts/verify_space.py')
+    sys.exit(2)
 
 def get_json(path):
     with urllib.request.urlopen(CDP + path, timeout=5) as r:

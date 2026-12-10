@@ -58,6 +58,7 @@ eq(policy.isOwnedExtensionBlob('blob:https://example.test/abc', extId), false, '
   const sent = [];
   const context = vm.createContext({
     console,
+    URL,
     Map,
     Set,
     Date,
@@ -105,9 +106,31 @@ eq(policy.isOwnedExtensionBlob('blob:https://example.test/abc', extId), false, '
     }
   `, context);
 
+  const refererSource = fs.readFileSync(require.resolve('../src/referer-rules.js'), 'utf8');
+  const legacy = {
+    id: 1374128646, priority: 1,
+    action: { type: 'modifyHeaders', requestHeaders: [{ header: 'referer', operation: 'set', value: 'https://player.example/' }] },
+    condition: { urlFilter: '||1l74k9t.example^', resourceTypes: ['xmlhttprequest', 'media', 'other'] },
+  };
+  const scoped = { ...legacy, condition: { ...legacy.condition, urlFilter: '||qdpgr0.example^', initiatorDomains: [extId] } };
+  let sessionRules = [legacy, { ...legacy, id: 2_000_001 }, { id: 42, action: { type: 'block' } }];
+  context.chrome.declarativeNetRequest = {
+    async getSessionRules() { return sessionRules.slice(); },
+    async updateSessionRules({ removeRuleIds, addRules = [] }) {
+      sessionRules = sessionRules.filter((r) => !removeRuleIds.includes(r.id)).concat(addRules);
+    },
+  };
+  vm.runInContext(refererSource, context);
+  // A scoped rule at a different ID and an active job both survive startup.
+  sessionRules.push({ ...scoped, id: 2_000_002 });
+  vm.runInContext("state.hlsJobs.set('running', { status: 'recording' });", context);
+
   const source = fs.readFileSync(require.resolve('../src/background-lifecycle.js'), 'utf8');
   vm.runInContext(source, context, { filename: 'background-lifecycle.js' });
   ok(!!context.MediaSniperLifecycle, 'runtime lifecycle installed in shared script realm');
+
+  await new Promise(setImmediate); // allow the boot-time DNR reconciliation to settle
+  eq(sessionRules.map((r) => r.id), [42, 2_000_002], 'boot removes wide rules from both ID schemes, keeping scoped and unrelated rules');
 
   const owned = 'blob:chrome-extension://' + extId + '/out';
   const pageBlob = 'blob:https://example.test/page';

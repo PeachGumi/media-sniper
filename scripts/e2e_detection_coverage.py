@@ -48,9 +48,14 @@ MIN_BYTES = int(os.environ.get("MEDIA_SNIPER_COVERAGE_MIN_BYTES", str(500 * 1024
 REAL_SITES = [
     "https://kick.com/xqc",
     "https://www.facebook.com/watch/?v=10153231379946729",
-    "https://x.com/CuteIdolSunna/status/2099586589567451609",
     "https://vimeo.com/76979871",
 ]
+# A real X post with video is measured only when one is supplied explicitly,
+# because the post URLs used in development belong to third-party accounts:
+#   MEDIA_SNIPER_TEST_X_URL=https://x.com/<user>/status/<id> python3 ...
+_x_post = os.environ.get("MEDIA_SNIPER_TEST_X_URL", "").strip()
+if _x_post.startswith("https://x.com/") or _x_post.startswith("https://twitter.com/"):
+    REAL_SITES.append(_x_post)
 
 verdict = {"cases": [], "pass": True}
 failures = []

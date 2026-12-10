@@ -94,6 +94,11 @@ eq(S.responseLooksMedia({ statusCode: 403, url: 'https://a.example/video.mp4', r
   eq(metadataHints.msg.items.length, 0, 'metadata-only/player/overlong hints rejected');
 }
 
+eq(S.sanitizeReportedItem({ url: 'https://cdn.test/clip.exe', kind: 'video', ext: 'exe' }).ext,
+  null, 'reports discard unapproved extensions');
+eq(S.sanitizeReportedItem({ url: 'https://cdn.test/clip', kind: 'video', ext: '3GP' }).ext,
+  '3gp', 'reports preserve approved container suffixes');
+
 // A content script/web page must never invoke privileged download operations.
 {
   const contentSender = { id: 'extid', url: 'https://site.example/', tab: { id: 1, url: 'https://site.example/' } };
@@ -164,6 +169,12 @@ eq(S.responseLooksMedia({ statusCode: 403, url: 'https://a.example/video.mp4', r
 
   const oldFetch = globalThis.fetch;
   globalThis.fetch = function () { return Promise.resolve({ ok: true }); };
+  const fakeFetch = globalThis.fetch;
+  let forwarded;
+  globalThis.fetch = function (input, init) {
+    forwarded = new Request(input, init);
+    return fakeFetch();
+  };
 
   S.prepare(fakeChrome);
 
@@ -236,6 +247,34 @@ eq(S.responseLooksMedia({ statusCode: 403, url: 'https://a.example/video.mp4', r
   const popupSender = { id: 'extid', url: 'chrome-extension://extid/popup/popup.html' };
   runtimeEvent.listeners[0]({ type: 'ms-queue-status' }, popupSender, function () {});
   eq(handledMessage.type, 'ms-queue-status', 'trusted extension UI message reaches background');
+
+  for (const type of ['ms-unknown', 'ms-navigation', 'ms-offscreen-fetch-blob']) {
+    eq(S.normalizeInboundMessage({ type }, popupSender, 'extid').ok, false, type + ' is not handled by the main listener');
+    let replied = false;
+    eq(runtimeEvent.listeners[0]({ type }, popupSender, function () { replied = true; }), false, type + ' is ignored');
+    eq(replied, false, type + ' does not get a competing reply');
+    eq(handledMessage.type, 'ms-queue-status', type + ' never reaches the main handler');
+  }
+
+  const controller = new AbortController();
+  const requestHeaders = { Authorization: 'Bearer fixture', [S.META_SOURCE_ORIGIN]: 'https://media.example' };
+  const request = new Request('https://media.example/clip', {
+    method: 'POST', body: 'fixture payload', signal: controller.signal, headers: requestHeaders,
+  });
+  const overrideRequest = request.clone();
+  globalThis.fetch(request, { cache: 'no-store' });
+  eq(forwarded.method, 'POST', 'Request method preserved');
+  ok(!!forwarded.body && request.bodyUsed, 'Request body transferred to the forwarded Request');
+  eq(forwarded.cache, 'no-store', 'unrelated init options preserved');
+  eq(forwarded.headers.get('Authorization'), 'Bearer fixture', 'Request keeps same-origin Authorization');
+  eq(forwarded.headers.has(S.META_SOURCE_ORIGIN), false, 'Request does not forward internal marker');
+  controller.abort();
+  eq(forwarded.signal.aborted, true, 'Request signal remains linked');
+  globalThis.fetch(new Request('https://other.example/clip', { headers: requestHeaders }));
+  eq(forwarded.headers.has('Authorization'), false, 'Request drops cross-origin Authorization');
+  globalThis.fetch(overrideRequest, { headers: { Accept: 'video/mp4' } });
+  eq(forwarded.headers.get('Accept'), 'video/mp4', 'explicit init.headers takes precedence');
+  eq(forwarded.headers.has('Authorization'), false, 'explicit init does not inherit Request headers');
 
   globalThis.fetch = oldFetch;
 }

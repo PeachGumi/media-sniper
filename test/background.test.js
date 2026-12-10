@@ -1657,6 +1657,32 @@ async function run() {
       'the runtime failure exposes the pattern for the popup grant');
   }
 
+  {
+    const guardedChrome = makeChrome();
+    const guardedCtx = makeContext(guardedChrome);
+    vm.runInContext(logicSrc, guardedCtx);
+    vm.runInContext(bgSrc, guardedCtx);
+    vm.runInContext(fs.readFileSync(require.resolve('../src/security-guard.js'), 'utf8'), guardedCtx);
+    vm.runInContext(`
+      MediaSniperSecurity.prepare(chrome);
+      const url = 'https://cdn.example.test/media.exe';
+      onSendHeaders({ url, requestHeaders: [
+        { name: 'Authorization', value: 'Bearer fixture' },
+        { name: L.SOURCE_ORIGIN_HEADER, value: 'https://cdn.example.test' },
+      ] });
+      const headers = headersFor(url);
+      fetch(url, { headers });
+      const item = normalizeItem({ url, ext: 'exe', contentType: 'video/webm' }, 1);
+      const entry = { item, filename: 'Folder/media.exe' };
+      requestChromeDownload(entry, { url, filename: entry.filename });
+    `, guardedCtx);
+    const sent = guardedChrome.__swFetchOpts[0].opts.headers;
+    eq(sent.Authorization, 'Bearer fixture', 'background replay keeps same-origin Authorization');
+    eq(sent['x-media-sniper-source-origin'], undefined, 'background replay strips the marker at fetch');
+    eq(guardedChrome.downloads.__downloads[0].opts.filename, 'Folder/media.webm',
+      'save boundary replaces an unsafe restored suffix with the normalized output extension');
+  }
+
   report('background');
 }
 

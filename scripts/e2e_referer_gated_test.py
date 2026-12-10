@@ -3,9 +3,9 @@
 answers 403 unless the request carries the embedding page's Referer, and that
 serves its segments under a name the HLS demuxer refuses (.jpg).
 
-This is the shape hianime's stream host creates. Measured on the live site
-(2026-09-28): `fetch.nexabloom.top/.../master.m3u8` returns 200 only for
-`Referer: https://megaplay.buzz/` - the player iframe's own origin - and 403 for
+This is the shape a referer-gated streaming CDN creates. Measured on a live
+site (2026-09-28): the CDN's `master.m3u8` returns 200 only when the request
+carries the embedding player's own origin as `Referer`, and 403 for
 no referer, for the wrong origin, or for the top page's origin. The extension's
 own fetch goes out with an empty Referer (the header is on fetch()'s forbidden
 list, so nothing in `headers` can set it) and the download dies as "http 403".

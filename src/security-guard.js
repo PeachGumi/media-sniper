@@ -11,7 +11,10 @@
 'use strict';
 
 const MediaSniperSecurity = (function () {
-  const META_SOURCE_ORIGIN = 'x-media-sniper-source-origin';
+  // In the worker, background.js loads logic.js before event dispatch.
+  function logic() {
+    return globalThis.MediaSniperLogic || require('./logic.js');
+  }
   const PENDING_TTL_MS = 15000;
   const PENDING_MAX = 256;
   const MAX_REPORT_ITEMS = 500;
@@ -88,11 +91,7 @@ const MediaSniperSecurity = (function () {
   }
 
   function captureAllowedName(name) {
-    const n = String(name || '').toLowerCase();
-    // Do not capture arbitrary X-* request headers. Those frequently contain
-    // CSRF/API/session tokens unrelated to media. Add narrowly scoped entries
-    // only when a concrete media provider requires one and tests cover it.
-    return n === 'authorization' || n === 'referer' || n === 'origin';
+    return logic().captureAllowedName(name);
   }
 
   function isSensitiveName(name) {
@@ -104,7 +103,9 @@ const MediaSniperSecurity = (function () {
   function headerEntries(headers) {
     if (!headers) return [];
     if (Array.isArray(headers)) {
-      return headers.map(function (h) { return [String(h.name || ''), String(h.value || '')]; });
+      return headers.map(function (h) {
+        return Array.isArray(h) ? h.map(String) : [String(h.name || ''), String(h.value || '')];
+      });
     }
     if (typeof Headers !== 'undefined' && headers instanceof Headers) {
       return Array.from(headers.entries());
@@ -114,7 +115,7 @@ const MediaSniperSecurity = (function () {
 
   function sourceOriginFromHeaders(headers) {
     for (const [name, value] of headerEntries(headers)) {
-      if (name.toLowerCase() === META_SOURCE_ORIGIN) return value || null;
+      if (name.toLowerCase() === logic().SOURCE_ORIGIN_HEADER) return value || null;
     }
     return null;
   }
@@ -129,7 +130,7 @@ const MediaSniperSecurity = (function () {
     const out = {};
     for (const [name, value] of entries) {
       const lower = name.toLowerCase();
-      if (lower === META_SOURCE_ORIGIN) continue; // internal metadata, never network
+      if (lower === logic().SOURCE_ORIGIN_HEADER) continue; // internal metadata, never network
       if (isSensitiveName(lower) && !sameOrigin) continue;
       out[name] = value;
     }
@@ -237,7 +238,7 @@ const MediaSniperSecurity = (function () {
       duration: finiteNonNegative(raw.duration),
     };
     if (raw.title != null) out.title = cleanText(raw.title, MAX_TEXT);
-    if (raw.ext != null) out.ext = cleanText(raw.ext, 12).replace(/[^a-z0-9]/gi, '').toLowerCase() || null;
+    if (raw.ext != null) out.ext = logic().allowedSaveExtension(raw.ext);
     if (raw.audioUrl && isAllowedMediaUrl(raw.audioUrl)) out.audioUrl = String(raw.audioUrl);
     if (raw.dashEntry != null && Number.isInteger(Number(raw.dashEntry))) out.dashEntry = Number(raw.dashEntry);
     if (raw.dashType === 'video' || raw.dashType === 'audio') out.dashType = raw.dashType;
@@ -257,7 +258,7 @@ const MediaSniperSecurity = (function () {
   }
 
   function normalizeInboundMessage(msg, sender, extensionId) {
-    if (!msg || typeof msg.type !== 'string') return { ok: false, error: 'invalid message' };
+    if (!msg || typeof msg.type !== 'string') return { ok: false, unhandled: true };
     const type = msg.type;
 
     if (CONTENT_TYPES.has(type)) {
@@ -289,7 +290,7 @@ const MediaSniperSecurity = (function () {
       return { ok: true, msg: msg };
     }
 
-    return { ok: true, msg: msg };
+    return { ok: false, unhandled: true };
   }
 
   function collectTargets(msg) {
@@ -350,10 +351,13 @@ const MediaSniperSecurity = (function () {
       return originals.responseAdd(fn, filter, extraInfoSpec);
     };
 
-    // Wrap the single background runtime listener with an explicit trust gate.
+    // Only background.js's main listener uses this policy. Later listeners
+    // (e.g. navigation-refresh) own their types and sender checks.
     c.runtime.onMessage.addListener = function (fn) {
+      c.runtime.onMessage.addListener = originals.runtimeMessageAdd;
       const guarded = function (msg, sender, sendResponse) {
         const normalized = normalizeInboundMessage(msg, sender, c.runtime.id);
+        if (normalized.unhandled) return false;
         if (!normalized.ok) {
           try { sendResponse({ error: 'rejected by security policy' }); } catch (e) { /* no receiver */ }
           return false;
@@ -380,9 +384,11 @@ const MediaSniperSecurity = (function () {
 
     if (originals.fetch) {
       globalThis.fetch = function (input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url);
-        if (init && init.headers) {
-          init = Object.assign({}, init, { headers: sanitizeHeadersForTargets(init.headers, [url]) });
+        const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+        const headers = init && init.headers !== undefined ? init.headers : (isRequest ? input.headers : null);
+        if (headers) {
+          const url = isRequest ? input.url : String(input);
+          init = Object.assign({}, init, { headers: sanitizeHeadersForTargets(headers, [url]) });
         }
         return originals.fetch(input, init);
       };
@@ -437,7 +443,7 @@ const MediaSniperSecurity = (function () {
           if (isBlacklisted(hostOf(details.url), blacklist)) return;
           const sourceOrigin = originOf(details.url);
           const promoted = Object.assign({}, p.details, {
-            requestHeaders: p.details.requestHeaders.concat(sourceOrigin ? [{ name: META_SOURCE_ORIGIN, value: sourceOrigin }] : []),
+            requestHeaders: p.details.requestHeaders.concat(sourceOrigin ? [{ name: logic().SOURCE_ORIGIN_HEADER, value: sourceOrigin }] : []),
           });
           capturedHeaderRegistration.fn(promoted);
         } catch (e) { /* fail closed: no credential promotion */ }
@@ -461,7 +467,7 @@ const MediaSniperSecurity = (function () {
   }
 
   return {
-    META_SOURCE_ORIGIN: META_SOURCE_ORIGIN,
+    get META_SOURCE_ORIGIN() { return logic().SOURCE_ORIGIN_HEADER; },
     originOf: originOf,
     captureAllowedName: captureAllowedName,
     isSensitiveName: isSensitiveName,

@@ -7,8 +7,8 @@ const { eq, ok, report } = require('./harness.js');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'referer-rules.js'), 'utf8');
 
-function load(chrome) {
-  const context = vm.createContext({ console, URL, Set, Map, Object, Array, String, Math, Promise, globalThis: null, module: { exports: {} }, exports: {} });
+function load(chrome, clock = Date, hasActiveWork = () => false) {
+  const context = vm.createContext({ console, URL, Date: clock, MediaSniperLifecycle: { hasActiveWork }, Set, Map, Object, Array, String, Math, Promise, globalThis: null, module: { exports: {} }, exports: {} });
   context.globalThis = context;
   if (chrome) context.chrome = chrome;
   vm.runInContext(source, context, { filename: 'referer-rules.js' });
@@ -19,8 +19,13 @@ function fakeChrome(opts) {
   opts = opts || {};
   const calls = [];
   let rules = [];
+  const store = {};
   const chrome = {
     runtime: { id: 'abcdefghijklmnopabcdefghijklmnop' },
+    storage: { session: {
+      async get(key) { return { [key]: store[key] }; },
+      async set(values) { Object.assign(store, structuredClone(values)); },
+    } },
     declarativeNetRequest: {
       async updateSessionRules(update) {
         calls.push(update);
@@ -28,8 +33,9 @@ function fakeChrome(opts) {
           throw new Error('initiatorDomains not allowed');
         }
         const remove = new Set(update.removeRuleIds || []);
-        rules = rules.filter((r) => !remove.has(r.id));
-        rules = rules.concat(update.addRules || []);
+        const next = rules.filter((r) => !remove.has(r.id)).concat(update.addRules || []);
+        if (new Set(next.map((r) => r.id)).size !== next.length) throw new Error('duplicate ID');
+        rules = next;
         return undefined;
       },
       async getSessionRules() { return rules.slice(); },
@@ -102,20 +108,77 @@ function fakeChrome(opts) {
 
     eq(await R.ensure(R.entriesFor(['blob:https://player.example/abc'], 'https://player.example/', null)),
       [], 'blob URLs are skipped');
-    eq(R.ruleIdFor('cdn.example'), R.ruleIdFor('cdn.example'), 'rule id is stable per host');
-    ok(R.ruleIdFor('cdn.example') !== R.ruleIdFor('cdn.other.example'), 'different hosts get different ids');
   }
 
-  // --- a Chrome that refuses initiatorDomains still gets the header --------
   {
     const fake = fakeChrome({ rejectInitiator: true });
     const R = load(fake.chrome);
-    eq(await R.ensure(R.entriesFor(['https://cdn.example/a.m3u8'], 'https://player.example/embed', null)),
-      ['cdn.example'], 'rule installed without the scope');
-    const rule = fake.rules()[0];
-    eq(rule.condition.initiatorDomains, undefined, 'scope dropped after rejection');
-    eq(rule.action.requestHeaders[0].value, 'https://player.example/', 'referer still set');
-    eq(rule.id, fake.calls[fake.calls.length - 1].removeRuleIds[0], 'the failed rule id is removed first');
+    const entries = R.entriesFor(['https://cdn.example/a.m3u8'], 'https://player.example/embed');
+    eq(await R.ensure(entries), [], 'scoped registration rejection fails closed');
+    eq(fake.rules(), [], 'no fallback rule installed');
+    eq(fake.calls.length, 1, 'only scoped registration attempted');
+    delete fake.chrome.runtime.id;
+    eq(await R.ensure(entries), [], 'missing extension ID fails closed');
+    eq(fake.calls.length, 1, 'missing ID does not attempt registration');
+  }
+
+  {
+    const fake = fakeChrome();
+    const R = load(fake.chrome);
+    // These hosts both produced ID 1374128646 under the old FNV allocator.
+    const entries = R.entriesFor(['https://1l74k9t.example/a', 'https://qdpgr0.example/a'], 'https://player.example/');
+    await Promise.all(entries.map((entry) => R.ensure(entry)));
+    const ids = fake.rules().map((r) => r.id);
+    eq(new Set(ids).size, 2, 'concurrent registration preserves both formerly colliding hosts');
+    await load(fake.chrome).ensure(entries);
+    eq(fake.rules().map((r) => r.id), ids, 'worker restart reuses existing host IDs');
+    await fake.chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ids[0]] });
+    eq(await R.ensure(entries[0]), ['1l74k9t.example'], 'externally removed rule is restored');
+    eq(fake.rules().length, 2, 'reconciled DNR has both rules again');
+  }
+
+  {
+    const fake = fakeChrome();
+    let now = 1_000_000;
+    let busy = false;
+    const boot = () => load(fake.chrome, { now: () => now }, () => busy);
+    const first = boot();
+    const add = (R, host) => R.ensure({ url: 'https://' + host + '/a', pageUrl: 'https://player.example/' });
+    await add(first, 'old.example');
+    now += first.RULE_TTL_MS;
+    busy = true;
+    const R = boot();
+    await R.cleanup();
+    eq(fake.rules().length, 1, 'active work protects scoped rules after restart');
+    busy = false;
+    await add(R, 'fresh.example');
+    eq(Object.keys(R.snapshot()), ['fresh.example'], 'addition expires old timestamp across restart');
+    const added = [];
+    for (let i = 0; i < R.MAX_SESSION_RULES; i++) {
+      now++;
+      added.push(add(R, 'host' + i + '.example'));
+    }
+    await Promise.all(added);
+    eq(fake.rules().length, R.MAX_SESSION_RULES, 'cumulative cap enforced across calls');
+    ok(!R.snapshot()['fresh.example'], 'least recently used rule evicted');
+    busy = true;
+    eq(await add(R, 'overflow.example'), [], 'capacity rejection does not evict rules during active work');
+    eq(fake.rules().length, R.MAX_SESSION_RULES, 'active rules retained at capacity');
+  }
+
+  {
+    const fake = fakeChrome();
+    const R = load(fake.chrome);
+    await R.ensure({ url: 'https://seed.example/a', pageUrl: 'https://player.example/' });
+    const seed = fake.rules()[0];
+    await fake.chrome.declarativeNetRequest.updateSessionRules({
+      addRules: Array.from({ length: R.MAX_SESSION_RULES + 1 }, (_, i) => ({
+        ...seed, id: seed.id + i + 1,
+        condition: { ...seed.condition, urlFilter: '||surplus' + i + '.example^' },
+      })),
+    });
+    eq(await load(fake.chrome).cleanup(), 2, 'cleanup trims pre-existing surplus rules');
+    eq(fake.rules().length, R.MAX_SESSION_RULES, 'remaining rules obey cumulative cap');
   }
 
   // --- no declarativeNetRequest API (permission missing) -------------------
@@ -127,4 +190,4 @@ function fakeChrome(opts) {
   }
 
   report('referer-rules');
-})();
+})().catch((err) => { console.error(err); process.exitCode = 1; });

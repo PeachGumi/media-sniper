@@ -2,7 +2,8 @@
 """Site matrix measurement for the detection adapters.
 
 VDH ships per-site content scripts (facebook, instagram, vk, ok.ru, bilibili,
-iq, canva, chaturbate, twitcasting, vimeo, kick, youtube). Media Sniper has
+iq, canva, twitcasting, vimeo, kick, youtube, and several others). Media
+Sniper has
 YouTube plus generic detection, so the question this answers is concrete: on
 which of those sites does the generic layer find nothing, and why.
 
@@ -42,8 +43,13 @@ DEFAULT_URLS = [
     "https://ok.ru/video/1876738110422",
     "https://www.facebook.com/watch/?v=10153231379946729",
     "https://www.instagram.com/p/CqLM8XwtWnH/",
-    "https://x.com/CuteIdolSunna/status/2099586589567451609",
 ]
+# A real X post with video is measured only when one is supplied explicitly,
+# because the post URLs used in development belong to third-party accounts:
+#   MEDIA_SNIPER_TEST_X_URL=https://x.com/<user>/status/<id> python3 ...
+_x_post = os.environ.get("MEDIA_SNIPER_TEST_X_URL", "").strip()
+if _x_post.startswith("https://x.com/") or _x_post.startswith("https://twitter.com/"):
+    DEFAULT_URLS.append(_x_post)
 
 verdict = {"sites": [], "pass": False}
 
